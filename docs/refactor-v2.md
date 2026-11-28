@@ -39,7 +39,9 @@ webapp 从 `planning.pipeline` / `planning.llm` 导入，不再 import plan_agen
   `scope="party"` 透出，前端预算卡标注"N 人合计"。旧产物无 party_size 时按 1 人，行为不变。
 - `itinerary.py`：移动、删除、改时间/备注、真实候选替换；编辑 0 LLM、0 外部调用。
   时间/备注目前只在 API 提供，网页仅移动/删除/替换。
-- `evidence.py`：保守网页价格归属；实体、费用类型或金额含义有歧义时保持待核实。
+- `evidence.py`：网页价格归属。解析走 `external.metaso_webpages()`（秘塔返回三层嵌套，
+  不能直接读 `data.webpages`）。带"约/参考/起/均价"的模糊报价仍采用，但 tip 前加"参考价："
+  标注；"预约/条约"的"约"不误判。实体、费用类型对不上或完全无价格数字时保持待核实。
 
 `audit_plans.py` 只读审计 `.cache/plans/`，报告写 `.cache/audits/`；缺失的旧字段记为 unknown，不能当成缺陷。
 
