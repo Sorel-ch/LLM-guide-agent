@@ -1,4 +1,12 @@
-"""费用按证据汇总；未知价格绝不按免费计入。"""
+"""费用按证据汇总；未知价格绝不按免费计入。
+
+口径（2026-11-23 起）：
+- 单条 cost 是**单价**：门票/城际车票是每人一份，餐饮是人均，住宿是每间每晚。
+- `known_total` 按 party_size 放大成**全程总费用**：门票、餐饮、市内/城际交通乘人数，
+  住宿按间不乘人数（一间房住多人，间数不由人数线性决定，保持每晚一份）。
+- `target` 是用户报的全程总预算，`over_budget` 拿总费用跟它比才有意义。
+  旧产物没有 party_size 时按 1 人，行为与从前一致。
+"""
 
 from __future__ import annotations
 
@@ -8,6 +16,9 @@ from .models import BudgetCategory, BudgetSummary, PlanDocument, adapt_legacy_pl
 
 
 CATEGORY_BY_KIND = {"attraction": "attractions", "meal": "meals", "hotel": "lodging"}
+# 随人数线性放大的类别：每人一张票、每人一顿饭、每人一张车票。
+# 住宿（hotel）不在内——按间计，一间可住多人。
+PER_PERSON_KINDS = {"attraction", "meal", "transit"}
 
 
 def calculate_budget(plan: PlanDocument, party_size: int = 1) -> BudgetSummary:
@@ -27,12 +38,13 @@ def calculate_budget(plan: PlanDocument, party_size: int = 1) -> BudgetSummary:
                 if item_id not in bucket.unknown_item_ids:
                     bucket.unknown_item_ids.append(item_id)
                 continue
-            # 餐饮/住宿价格沿用旧方案的人均参考口径；酒店每晚出现一次。
-            multiplier = party_size if item.type == "meal" else 1
+            # 门票/餐饮/交通乘人数；住宿按间不乘。
+            multiplier = party_size if item.type in PER_PERSON_KINDS else 1
             bucket.known_subtotal += item.cost * multiplier
     unknown = list(dict.fromkeys(x for b in categories.values() for x in b.unknown_item_ids))
     total = sum(b.known_subtotal for b in categories.values())
     return BudgetSummary(categories=categories, known_total=total, unknown_item_ids=unknown,
+                         party_size=party_size,
                          target=plan.budget_yuan,
                          over_budget=bool(plan.budget_yuan and total > plan.budget_yuan))
 
@@ -53,7 +65,7 @@ def enrich_plan(raw: dict[str, Any]) -> dict[str, Any]:
     plan.quality = QualityReport(schema_valid=True,
                                  feasible=not any(i.severity == "error" for i in issues),
                                  issues=issues)
-    plan.budget_summary = calculate_budget(plan)
+    plan.budget_summary = calculate_budget(plan, party_size=plan.party_size)
     # 同时把审计的临时 ID 固定到条目，供编辑与费用待核实项对齐。
     for day in plan.days:
         for idx, item in enumerate(day.timeline):

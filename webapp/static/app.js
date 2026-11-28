@@ -390,11 +390,12 @@ function renderBudget(p) {
   box.hidden = !b;
   if (!b) return;
   const names = { attractions: "景点", meals: "餐饮", lodging: "住宿", local_transport: "市内交通", intercity_transport: "城际交通" };
-  box.innerHTML = `<h2>预算明细 <small>已知费用，不含待核实项</small></h2>
+  const party = b.party_size || p.party_size || 1;
+  box.innerHTML = `<h2>预算明细 <small>${party > 1 ? `${party} 人合计 · ` : ""}已知费用，不含待核实项</small></h2>
     <div class="budget-grid">${Object.entries(b.categories || {}).map(([k, v]) =>
       `<div><span>${names[k] || k}</span><b>¥${esc(v.known_subtotal)}</b>
        <small>${v.unknown_item_ids.length ? `${v.unknown_item_ids.length} 项待询价` : "金额齐全"}</small></div>`).join("")}</div>
-    <p class="budget-total">已知至少 <b>¥${esc(b.known_total)}</b> / 预算 ¥${esc(b.target || 0)}
+    <p class="budget-total">已知至少 <b>¥${esc(b.known_total)}</b>${party > 1 ? `（${party} 人）` : ""} / 预算 ¥${esc(b.target || 0)}
     <span>另有 ${(b.unknown_item_ids || []).length} 项待询价</span></p>
     ${b.over_budget ? '<p class="quality-warning">已知费用已超过预算；待核实费用尚未计入。</p>' : ""}`;
 }

@@ -395,6 +395,7 @@ def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: lis
         "start_date": start,
         "end_date": out_days[-1]["date"],
         "budget_yuan": needs.get("budget_yuan") or 0,
+        "party_size": int(needs.get("party_size") or 1),
         "weather_forecast": forecast,
         "weather_note": weather_note,
         "sources": {"wiki_pages": pages, "external_calls": ext["external_count"],
