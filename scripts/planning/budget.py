@@ -38,11 +38,16 @@ def calculate_budget(plan: PlanDocument, party_size: int = 1) -> BudgetSummary:
 
 
 def enrich_plan(raw: dict[str, Any]) -> dict[str, Any]:
-    """输出新质量与预算字段；历史方案不补造“已校验”的结论。"""
+    """输出新质量与预算字段；历史方案不补造已校验的结论。
+
+    只有本函数产出的才是新方案：显式打 schema_version=2。
+    历史文件走 adapt_legacy_plan 内存适配，版本由 setdefault 推断，不回写。
+    """
     from .audit import audit_plan
-    from .models import QualityReport, ValidationIssue
+    from .models import SCHEMA_VERSION, QualityReport, ValidationIssue
 
     plan = adapt_legacy_plan(raw)
+    plan.schema_version = SCHEMA_VERSION
     report = audit_plan(raw)
     issues = [ValidationIssue.model_validate(i) for i in report["issues"]]
     plan.quality = QualityReport(schema_valid=True,

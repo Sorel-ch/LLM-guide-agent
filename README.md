@@ -7,8 +7,9 @@
 
 - **网页版是主入口**：多轮对话问清五项（目的地 / 起点 / 时间 / 预算 / 偏好）→ 候选策展与确定性排程 →
   地图 + 逐日时间线 + 分类预算 + 修订编辑 + 导出。见 [webapp/](webapp/) 与 [v2 重构说明](docs/refactor-v2.md)。
-- **命令行可直接跑管线**（[scripts/plan_agent.py](scripts/plan_agent.py)）：支持交互追问、
-  离线预演、`--json` 结构化输出；耗时取决于取数、模型与缓存，不能按旧样本作固定承诺。
+- **命令行可直接跑管线**（[scripts/plan_agent.py](scripts/plan_agent.py)，薄 CLI 入口，
+  实现在 [scripts/planning/](scripts/planning/)）：支持交互追问、离线预演、
+  curated 直接出结构化 `final_plan`；耗时取决于取数、模型与缓存，不能按旧样本作固定承诺。
 - **不依赖 Cline 或其他外部 agent 客户端**：澄清、取数顺序、模型调用、结果落盘都在本仓库内完成。
   `.mcp.json` 里的 MCP server 现在是可选的对外集成面，不是运行前提。
 - **`wiki/` 与 `raw/` 对 agent 只读**：规划时只查不改。知识库由人工维护并提交，
@@ -19,14 +20,13 @@
 
 ```
 浏览器 (webapp/static/) ──HTTP──> 薄后端 (webapp/server.py, FastAPI)
-                                      │ import run_plan()
+                                      │ from planning.pipeline import run_plan
                                       v
-                            scripts/plan_agent.py（CLI / 兼容入口）
-                                      v
-                            scripts/planning/（v2 受控策展）
-                              ├─ A 澄清 → B1 只读 wiki → B2 共享取数
-                              ├─ 景点策展（小输出 LLM，仅引用真实候选）
-                              └─ 分天 / 餐宿 / 路线 / 时间 / 预算 / 校验（代码）
+                            scripts/planning/（管线实现；plan_agent.py 只是 CLI 入口）
+                              ├─ pipeline.py：A 澄清 → B1 只读 wiki → B2 共享取数
+                              ├─ orchestrator.py：景点策展（小输出 LLM，仅引用真实候选）
+                              │   → 分天 / 餐宿 / 路线 / 时间 / 预算 / 校验（代码）
+                              └─ legacy/：旧全文管线（C 初稿 → D 补查 → E 终稿），仅对照
                                       │
                                       ├─ .cache/plans/<plan_id>.json（原始方案）
                                       └─ .cache/revisions/<plan_id>/（编辑修订）
@@ -40,8 +40,8 @@
 
 | 路径 | 作用 |
 |---|---|
-| `scripts/plan_agent.py` | CLI、共享工具/地理内核与 `legacy` 对照入口 |
-| `scripts/planning/` | v2 策展、排程、预算、语义校验与修订 |
+| `scripts/plan_agent.py` | 薄 CLI 入口（参数解析、交互追问、汇总行） |
+| `scripts/planning/` | 管线全部实现：curated 策展、共享取数/地理内核、排程、预算、校验、修订与 legacy 对照 |
 | `scripts/audit_plans.py` | 既有方案只读质量审计，报告写 `.cache/audits/` |
 | `webapp/` | FastAPI 薄后端 + 无构建单页前端 |
 | `mcp/travel_mcp.py` | 高德 / 秘塔工具（MCP stdio） |
@@ -94,7 +94,7 @@ E:\code\LLM-guide-agent\.venv\Scripts\python.exe -m uvicorn webapp.server:app --
 ### 3. 命令行
 
 ```bat
-E:\code\LLM-guide-agent\.venv\Scripts\python.exe scripts/plan_agent.py "从杭州去成都玩三天，预算 2000，想吃川菜、看大熊猫" --date 2026-10-21 --json
+E:\code\LLM-guide-agent\.venv\Scripts\python.exe scripts/plan_agent.py "从杭州去成都玩三天，预算 2000，想吃川菜、看大熊猫" --date 2026-10-21
 ```
 
 常用开关：
@@ -103,9 +103,9 @@ E:\code\LLM-guide-agent\.venv\Scripts\python.exe scripts/plan_agent.py "从杭�
 |---|---|
 | `--offline` | 不联网、不调模型，只打印将发出的调用清单 |
 | `--skip-llm` | 只跑到取数阶段，检查注入模型的上下文 |
-| `--json` | 出结构化 `final_plan` 并落 `.cache/plans/` |
+| `--json` | 仅 legacy 对照用：阶段 C 走结构化 prompt；curated 不需要本参数 |
 | `--needs '<JSON>'` | 跳过抽取，直接给需求 |
-| `--pipeline curated` | 默认策展内核，**必须搭配 `--json`**；不带 JSON 的真实运行需显式 `--pipeline legacy` |
+| `--pipeline curated` | 默认策展内核，直接出 `final_plan` 并落 `.cache/plans/`，无需 `--json` |
 | `--pipeline legacy` | 旧全文生成管线，支持 Markdown/JSON，供对照 |
 | `--max-external 32` | 主取数软上限；`0` 为 CLI 默认不限，终稿补腿走独立额度 |
 | `--max-extra N` | legacy 补查上限；`-1` 不限、`0` 关闭；curated 不使用该阶段 |

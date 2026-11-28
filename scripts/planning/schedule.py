@@ -4,8 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
+from .geo import km_between
+from .legs import LEG_TOPUP_CAP
 
-def adjacent_legs(pa, groups: list[dict[str, Any]], pois: dict[str, dict],
+
+def adjacent_legs(groups: list[dict[str, Any]], pois: dict[str, dict],
                   adcode: str | None, city: str) -> list[tuple[str, dict]]:
     calls = []
     for day in groups:
@@ -15,7 +18,7 @@ def adjacent_legs(pa, groups: list[dict[str, Any]], pois: dict[str, dict],
                 continue
             if previous and previous["name"] in pois and item["name"] in pois:
                 a, b = pois[previous["name"]], pois[item["name"]]
-                distance = pa.km_between(a, b)
+                distance = km_between(a, b)
                 calls.append(("get_amap_direction", {
                     "origin": a["coord"], "destination": b["coord"],
                     "mode": "walking" if distance <= 2.5 else "transit",
@@ -31,7 +34,7 @@ def adjacent_legs(pa, groups: list[dict[str, Any]], pois: dict[str, dict],
         if key not in seen:
             seen.add(key)
             unique.append((tool, args))
-    return unique[:pa.LEG_TOPUP_CAP]
+    return unique[:LEG_TOPUP_CAP]
 
 
 def fill_transit(groups: list[dict[str, Any]], legs: list[dict[str, Any]]) -> None:
