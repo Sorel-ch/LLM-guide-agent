@@ -106,6 +106,35 @@ def test_extract_price():
     assert extract_price("某酒店", "hotel", [("metaso_web_search", {"q": "某酒店 每晚 房价"}, flat)]) is None
     free = {"ok": True, "data": {"webpages": [{"title": "玄武湖", "snippet": "玄武湖景区免费开放"}]}}
     assert extract_price("玄武湖景区", "attraction", [("metaso_web_search", {"q": "玄武湖景区 门票"}, free)])["value"] == 0
+    # 多实体汇总摘要：价格/免费必须绑定到该实体，不能串到隔壁景点。
+    multi = {"ok": True, "data": {"webpages": [{"title": "南京景点门票汇总", "snippet":
+        "玄武湖：免费。南京城墙：分段收费，如台城段30元。明孝陵60元+美龄宫30元。南京博物院：免费需预约。"}]}}
+    # 台城：应拿到 30 元，不能被玄武湖/南京博物院的"免费"误判成 0。
+    r_taicheng = extract_price("南京城墙台城景区", "attraction", [("metaso_web_search", {"q": "南京城墙台城景区 门票"}, multi)])
+    assert r_taicheng and r_taicheng["value"] == 30, f"台城应得 30 而非免费/缺失，实际 {r_taicheng}"
+    # 明孝陵：应拿到 60，不能拿到美龄宫的 30 或误判免费。
+    r_mxl = extract_price("明孝陵景区", "attraction", [("metaso_web_search", {"q": "明孝陵景区 门票"}, multi)])
+    assert r_mxl and r_mxl["value"] == 60, f"明孝陵应得 60，实际 {r_mxl}"
+    # 南京市博物馆 vs 南京博物院是不同馆，不能互配。
+    assert not entity_matches_public("南京市博物馆", "南京博物院：免费需预约")
+    assert not entity_matches_public("南京博物院", "南京市博物馆 门票5元")
+    # 酒店别分店不匹配。
+    assert not entity_matches_public("汉庭酒店(南京北京东路九华山地铁站店)", "汉庭宁波火车站店198元")
+    # 限时免费活动 + 常态票价并存：应取常态价，不判免费。
+    promo = {"ok": True, "data": {"webpages": [{"title": "南京大报恩寺、红山动物园12月免费开放",
+        "snippet": "大报恩寺遗址公园是4A级景区。目前大报恩寺遗址公园门票约90元，学生及儿童票30元。"}]}}
+    r_promo = extract_price("大报恩寺遗址景区", "attraction", [("metaso_web_search", {"q": "大报恩寺遗址景区 门票"}, promo)])
+    assert r_promo and r_promo["value"] == 90, f"限时免费活动不应盖过常态 90 元，实际 {r_promo}"
+    # 同条有历史价与"降为/下调至"现价：取现价。
+    cut = {"ok": True, "data": {"webpages": [{"title": "南京总统府",
+        "snippet": "成人票门40元，网络价37元。2020年5月1日起，南京总统府景区门票价格将由40元/人次降为35元/人次。"}]}}
+    r_cut = extract_price("总统府", "attraction", [("metaso_web_search", {"q": "总统府 门票"}, cut)])
+    assert r_cut and r_cut["value"] == 35, f"应取降价后的 35 元，实际 {r_cut}"
+
+
+def entity_matches_public(name, text):
+    from planning.evidence import entity_matches
+    return entity_matches(name, text)
 
 
 if __name__ == "__main__":
