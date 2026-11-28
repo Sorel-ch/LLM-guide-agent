@@ -17,13 +17,13 @@ import httpx
 from .assemble import extract_json
 
 EXTRACTION_SCHEMA = """{"origin":"","origin_city":"","destination_city":"","intercity":true,
-"day_trip":true,"days":3,"budget_yuan":300,"themes":["美食"],"must_visit":["校区参观"],
+"day_trip":true,"days":3,"budget_yuan":300,"party_size":1,"themes":["美食"],"must_visit":["校区参观"],
 "need_intercity_ticket":true,"date":"YYYY-MM-DD"}"""
 
 # 下游是按键名直接取值的（plan_wave1 要 needs["destination_city"]），
 # 模型整块漏给某个字段时靠这份默认值兜住。
 NEEDS_DEFAULTS = {"origin": "", "origin_city": "", "destination_city": "", "intercity": False,
-                  "day_trip": True, "days": 1, "budget_yuan": 0, "themes": [], "must_visit": [],
+                  "day_trip": True, "days": 1, "budget_yuan": 0, "party_size": 1, "themes": [], "must_visit": [],
                   "need_intercity_ticket": False, "date": ""}
 
 SYSTEM_EXTRACT = (
@@ -31,7 +31,8 @@ SYSTEM_EXTRACT = (
     + EXTRACTION_SCHEMA
     + "\n规则：origin 是出发地原名，origin_city 是它所在的城市；destination_city 只写城市名；"
       "days 是题目要求的总天数（含首尾日），一日游填 1，题目没说清填 1；"
-      "budget_yuan 没有就填 0；need_intercity_ticket 只要 intercity 为 true 就置 true"
+      "budget_yuan 没有就填 0；party_size 是同行人数（含自己），题目没提就填 1；"
+      "need_intercity_ticket 只要 intercity 为 true 就置 true"
       "（不要等题目明说票价）。"
       "不要输出 JSON 以外的任何字符。"
 )
@@ -132,7 +133,7 @@ SYSTEM_CLARIFY = (
     "3. 只为 unknown 的槽提问，顺序 目的地→起点→时间→预算→偏好，一次最多 3 条；"
     "已经答过的槽不要再问；\n"
     "4. 五项全是 stated/waived 时 questions 给空数组 []；\n"
-    "5. needs 里没说的字段照默认填（预算不限填 0、日期没给按日期提示），"
+    "5. needs 里没说的字段照默认填（预算不限填 0、日期没给按日期提示、人数没提 party_size 填 1），"
     "但缺口以 filled 为准，别用默认值冒充 stated；【日期提示】给了具体日期时，"
     "时间就算 stated（那是用户在表单/参数里选过的）；\n"
     "6. options 给 2~4 个可直接点短答案，不确定就别给；"

@@ -60,8 +60,33 @@ def test_audit():
     assert legacy["unknown"]["sights"] == 1 and "sights_count" not in legacy["issue_counts"]
 
 
+def test_party_size():
+    # 4 人：门票/餐饮/城际车票乘 4，住宿按间不乘；over_budget 拿总费用比总预算。
+    raw = {"plan_id": "p4", "days_count": 1, "start_date": "2026-01-01", "party_size": 4,
+           "budget_yuan": 1000,
+           "days": [{"day": 1, "date": "2026-01-01",
+                     "timeline": [
+                         {"type": "attraction", "name": "门票", "cost": 50},
+                         {"type": "meal", "name": "午餐", "cost": 30},
+                         {"type": "hotel", "name": "酒店", "cost": 200},
+                         {"type": "transit", "name": "杭州→南京", "cost": 100,
+                          "path_status": "cross_city"}]}]}
+    b = enrich_plan(raw)["budget_summary"]
+    # 门票 50*4 + 餐 30*4 + 宿 200*1 + 城际 100*4 = 200+120+200+400 = 920
+    assert b["known_total"] == 920 and b["party_size"] == 4 and b["scope"] == "party"
+    assert b["categories"]["lodging"]["known_subtotal"] == 200
+    assert b["categories"]["attractions"]["known_subtotal"] == 200
+    assert not b["over_budget"]
+    raw["budget_yuan"] = 800
+    assert enrich_plan(raw)["budget_summary"]["over_budget"]
+    # 默认 1 人：与旧口径一致
+    solo = dict(raw, party_size=1)
+    assert enrich_plan(solo)["budget_summary"]["known_total"] == 50 + 30 + 200 + 100
+
+
 if __name__ == "__main__":
     test_models()
     test_opening()
     test_audit()
-    print("3 组契约与审计测试通过")
+    test_party_size()
+    print("4 组契约与审计测试通过")
