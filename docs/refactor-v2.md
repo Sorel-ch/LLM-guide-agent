@@ -31,8 +31,12 @@ webapp 从 `planning.pipeline` / `planning.llm` 导入，不再 import plan_agen
 - `experts.py` / `orchestrator.py`：候选策展和共享状态编排；LLM 只能引用真实候选 ID。
 - `routing.py` / `schedule.py`：策展后纯几何分天（geo 内核）、保守排程与实际相邻路段。
 - `quality.py` / `audit.py`：类别、重复、营业窗口、时间等语义检查，不以 `degraded=false` 当合格。
-- `budget.py`：已知至少金额 + 待询价条目；unknown 不等于免费，餐饮为人均、酒店为每晚；
-  当前按 1 人合计，`party_size` 未接入 Web 与最终预算。
+- `budget.py`：已知至少金额 + 待询价条目；unknown 不等于免费。
+  **口径（2026-11-23 起）**：单条 cost 是单价（门票/车票每人一份、餐饮人均、住宿每间每晚）；
+  `known_total` 按 `party_size` 放大成全程总费用——门票、餐饮、市内/城际交通乘人数，
+  住宿按间不乘人数。`target` 是用户报的全程总预算，`over_budget` 拿总费用跟它比。
+  人数来自需求抽取/澄清（对话里提了才改，没提默认 1），`budget_summary.party_size` 与
+  `scope="party"` 透出，前端预算卡标注"N 人合计"。旧产物无 party_size 时按 1 人，行为不变。
 - `itinerary.py`：移动、删除、改时间/备注、真实候选替换；编辑 0 LLM、0 外部调用。
   时间/备注目前只在 API 提供，网页仅移动/删除/替换。
 - `evidence.py`：保守网页价格归属；实体、费用类型或金额含义有歧义时保持待核实。
@@ -74,6 +78,8 @@ webapp 从 `planning.pipeline` / `planning.llm` 导入，不再 import plan_agen
 
 - `schema_version` / `revision` / `item_id`：版本与条目标识。2026-11-23 起新方案由
   `budget.enrich_plan` 显式打 `schema_version=2`；旧历史读取时内存适配，版本靠字段推断，不回写。
+- `party_size`：同行人数（默认 1），来自需求抽取/澄清；`budget_summary.scope="party"`、
+  `budget_summary.party_size` 与之对应，预算按人数放大（见 budget.py 口径）。
 - `budget_summary`：`categories`、`known_total`、`unknown_item_ids`、`target`、`over_budget`；
   每类有 `known_subtotal/unknown_item_ids`，未知不等于 0。
 - `quality`：`schema_valid/feasible/issues[{code,severity,message,day,item_id}]`。
@@ -91,3 +97,16 @@ webapp 从 `planning.pipeline` / `planning.llm` 导入，不再 import plan_agen
 - 天气仍按高德返回展示，超出预报期不能推断；目前只把明确营业冲突交给代码修复，
   不是完整的法定节假日/每周闭馆日约束求解器。
 - 只读 `wiki/`、`raw/`，工具并发 2、web 主取数软上限 32、终稿补腿独立额度、只监听本机的约束不变。
+
+## 长期待办（暂不实施，2026-11-23 记录）
+
+以下是已识别、但当前自用场景下**不打算近期做**的项，留作以后需要时的清单。
+不要在文档其它地方把它们写成"已实现"或"必修 bug"。
+
+- **替换候选的服务端白名单强校验**：后端目前只校验候选结构，不校验其确属本次快照。
+  自用、本机无鉴权，风险可接受；若日后对外提供 API 再补 `edit_candidates` 索引校验。
+- **前端路线自定义**：跨天自由拖点、自由文本新增地点、网页端 `set_time`/`set_note` 控件、
+  编辑后自动重排时间轴/补测新腿。编辑能力目前停留在移动/删除/替换（+API 的 set_time/set_note），
+  更自由的自定义与自动重排留作长期方向。
+- **完整的日期感知约束**：法定节假日/每周闭馆日/天气成为真正的求解约束，目前只修复明确营业冲突。
+- **折返比与餐宿动线的多城对照优化**：单城（南京）结果不是普遍质量保证。

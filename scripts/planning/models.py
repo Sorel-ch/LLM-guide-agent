@@ -26,7 +26,7 @@ class OutputModel(BaseModel):
 
 
 class TravelNeeds(InputModel):
-    """兼容旧 NEEDS_DEFAULTS 的需求；金额默认是一人的全程预算。"""
+    """兼容旧 NEEDS_DEFAULTS 的需求；budget_yuan 是全程总预算，party_size 是同行人数。"""
 
     origin: str = ""
     origin_city: str = ""
@@ -104,7 +104,8 @@ class BudgetCategory(OutputModel):
 
 class BudgetSummary(OutputModel):
     currency: Literal["CNY"] = "CNY"
-    scope: Literal["person"] = "person"
+    scope: Literal["person", "party"] = "party"
+    party_size: int = Field(default=1, ge=1, le=20)
     categories: dict[str, BudgetCategory] = Field(default_factory=dict)
     known_total: int = 0
     estimated_min: int | None = Field(default=None, ge=0)
@@ -172,6 +173,7 @@ class PlanDocument(OutputModel):
     start_date: str | None = None
     end_date: str | None = None
     budget_yuan: int = Field(default=0, ge=0)
+    party_size: int = Field(default=1, ge=1, le=20)
     budget_summary: BudgetSummary | None = None
     weather_forecast: list[dict[str, Any]] = Field(default_factory=list)
     weather_note: str | None = None

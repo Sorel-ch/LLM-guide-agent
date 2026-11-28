@@ -76,7 +76,7 @@ def revise_plan(raw: dict[str, Any], base_revision: int,
     for day in plan.days:
         day.sights = sum(i.type == "attraction" for i in day.timeline)
     plan.revision += 1
-    plan.budget_summary = calculate_budget(plan)
+    plan.budget_summary = calculate_budget(plan, party_size=plan.party_size)
     # 修改相邻顺序后旧腿可能不再对应，未重测时只能标 missing。
     plan.sources.setdefault("edit_history", []).append(
         {"revision": plan.revision, "operations": operations, "llm_calls": 0, "external_calls": 0})

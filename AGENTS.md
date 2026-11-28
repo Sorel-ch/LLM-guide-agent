@@ -171,11 +171,15 @@ webapp 从 `planning.pipeline` 导入 `run_plan`/`save_plan`，从 `planning.llm
 编辑修订写 `.cache/revisions/`，原始 `.cache/plans/` 历史不覆盖；编辑默认 0 LLM/0 外部调用，
 新顺序不得冒用旧实测折线。预算只合计有证据的金额，unknown 不等于免费；
 策展不能创建候选 ID，网页金额归属有歧义时仍保持待核实。
+**人数口径（2026-11-23 起）**：需求带 `party_size`（默认 1，澄清/抽取从对话识别，没提不追问）；
+`known_total` 按人数放大成全程总费用——门票/餐饮/市内/城际交通乘人数、住宿按间不乘；
+`target` 是全程总预算，`over_budget` 拿总费用比；`budget_summary.scope="party"` + `party_size` 透出，
+前端预算卡标"N 人合计"。旧产物无 party_size 按 1 人。
 修订写 `.cache/revisions/<plan_id>/<n>.json` 与 `latest.json`；过期 `base_revision` 必须 409，
 详情默认读最新修订，`/revisions/0` 永远保留原方案。替换候选项由前端从 `edit_candidates` 提供；
-**后端目前只校验候选结构，没有校验其确属该快照**，
-调用 API 时不能把它当成服务端白名单。移动/替换会把旧实测腿标 missing，删除条目尚不会；
-编辑不会自动重排时间或补测新腿。文档不得写成已实现这些未完成能力。
+**后端目前只校验候选结构，没有校验其确属该快照**（自用本机，列入 `docs/refactor-v2.md` 长期待办）。
+移动/替换会把旧实测腿标 missing，删除条目尚不会；编辑不会自动重排时间或补测新腿
+（前端路线自定义与自动重排同属长期待办）。文档不得写成已实现这些未完成能力。
 
 ## 快速管线（scripts/plan_agent.py，legacy 对照）
 
