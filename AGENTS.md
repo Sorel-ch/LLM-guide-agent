@@ -35,7 +35,8 @@
 2. `--skip-llm`：跑到阶段 B，把注入模型的上下文写 `.cache/plan_run.md`。
    台账渲染配额、住宿有没有被提到前面、【建议顺序】分天是否合理，都在这里看。
    v2 这一阶段尚未单独输出策展输入/分天结果；需要时应补可观测产物，别靠真实 LLM 反复试。
-3. 真跑 `--json`：出 `final_plan` 并落 `.cache/plans/<plan_id>.json`。
+3. 真跑：curated 默认路径直接出 `final_plan` 并落 `.cache/plans/<plan_id>.json`，不需要 `--json`；
+   `--json` 只在 `--pipeline legacy` 对照时决定阶段 C 是否走结构化 prompt。
    **跑之前先翻 `.cache/plans/` 里的既有方案能不能复用**，别为同一题重复烧额度。
 
 CLI 汇总行给的是 `total_seconds / llm_calls / external_calls / degraded / 条目 /
@@ -73,17 +74,16 @@ photo/location/path / 景点=x/x/x / 折返比`。逐条验收口径：
 
 ## 子代理委派（flash-worker）
 
-`.claude/agents/flash-worker.md` 是执行型子代理（flash 模型，便宜、适合多步骤但不需要判断的活）。
-维护会话默认把下面这些**交给它**，自己只读它的结论，不再一条条手跑：
+`.claude/agents/flash-worker.md` 是**执行单元**。
+按任务是否需要判断来委派，目标明确、证据可复核的工作优先交给它：
 
-- 一次要读 3 个以上文件，或同一关键词要在多个目录里扫：给它明确范围，让它回报"路径 + 关键行 + 结论"。
+- 按明确问题清单跨文件搜集证据，回报"路径 + 关键行 + 结论"，不独立决定修复方案。
 - 验证阶梯里的机械步骤：跑 `--offline` / `--skip-llm` / 测试脚本，把 CLI 汇总行与报错原样贴回。
 - 已经拆好的改代码步骤：文件、改法、验收命令都明确，不需要再权衡。
 - 大段产物整理：`.cache/` 日志、命令输出压成关键行清单。
 
-留在主会话：需求澄清与取舍、跨模块排错、方案与文档撰写、需要完整上下文的判断，
-以及所有提交与对外动作。子代理不提交、不写 `wiki/`/`raw/`；它的回报只是素材，
-最终仍按上面的验收口径复核。
+每次委派写清允许修改的文件、禁止事项、验收命令、预期输出与失败回报方式；只并行真正独立的工作，
+不让子代理与主会话同时改同一批文件。主会话保留需求取舍、跨模块排错、方案与文档撰写。
 
 ## 只读边界（硬约束）
 
@@ -147,17 +147,26 @@ Query **没有写库分支**：不建页、不改页、不动 `index.md`/`log.md
 在有限调用预算下不要调用，只有人工巡检全库时才用。
 返回的 `meta.warnings` 会把"已过期""坐标未核验"直接说给调用方，调用方据此决定转调高德/秘塔。
 
-## v2 受控策展（当前默认，2026-11-19）
+## v2 受控策展（当前默认，2026-11-19；2026-11-23 模块化）
 
-默认 `run_plan()` 走 `scripts/planning/orchestrator.py`：A 澄清/B1 wiki/B2 共享取数保持不变，
-随后只让 LLM 从真实候选 ID 做景点语义策展，代码负责分天、餐宿、相邻路段、排程、营业冲突、预算与校验。
+默认 `run_plan()` 走 `scripts/planning/pipeline.py` → `orchestrator.py`：
+A 澄清/B1 wiki/B2 共享取数保持不变，随后只让 LLM 从真实候选 ID 做景点语义策展，
+代码负责分天、餐宿、相邻路段、排程、营业冲突、预算与校验。
 带 `needs` 时正常为 1 次 LLM（另有澄清则再加 1 次）；`--pipeline legacy` 只作旧行为对照。
-curated 目前只在 `--json` 下生效；不带 `--json` 的 CLI 真跑须显式 `--pipeline legacy`。
-`--offline` 目前也仍打印 legacy 的 C/D/E 文案，只代表旧取数清单预览，不是 curated 的实际阶段。
-**已知计数偏差**：curated 无 `needs` 时产物 `sources.llm_calls` 仍写 1，未包含澄清那次；
-修代码前不能拿这个字段做严格成本验收。
-本节以下“快速管线”中 C/D/E 全文生成、模型缺口清单等描述是 legacy 的实现与历史实测约束，
-不能误当成 v2 还在执行的阶段；新模块职责、编辑/导出与验收记录见 `docs/refactor-v2.md`。
+**curated 是完整默认路径**：CLI 不带 `--json` 也直接出 final_plan 并落盘；
+`--offline` 会按所选管线打印各自的文案（curated 说明"澄清+策展 2 次 LLM、其余代码执行"）。
+`sources.llm_calls` 已修为 A+C 的真实合计（澄清那次也计入），可用于成本验收；
+新方案统一 `schema_version=2`（`budget.enrich_plan` 显式打标），历史文件读取时内存适配不回写。
+
+**模块地图**（2026-11-23 把 2408 行的 plan_agent.py 拆完）：
+`plan_agent.py` 只剩 CLI 参数与主循环；实现全在 `scripts/planning/`——
+`runtime`（.env/MCP 导入）、`llm`（模型调用+澄清）、`wikilib`（B1）、
+`external`+`tools`（B2 取数与执行）、`geo`（距离/分天/开放路径）、
+`context`（台账与【建议顺序】装配）、`orchestrator`（curated 编排）、
+`legs`（折线回查/补腿）、`assemble`（final_plan 适配）、`legacy/`（旧 C/D/E 对照）。
+webapp 从 `planning.pipeline` 导入 `run_plan`/`save_plan`，从 `planning.llm` 导入
+`clarify`/`NEEDS_DEFAULTS`，不再 import plan_agent。
+新模块职责、编辑/导出与验收记录见 `docs/refactor-v2.md`。
 
 编辑修订写 `.cache/revisions/`，原始 `.cache/plans/` 历史不覆盖；编辑默认 0 LLM/0 外部调用，
 新顺序不得冒用旧实测折线。预算只合计有证据的金额，unknown 不等于免费；
@@ -175,7 +184,7 @@ curated 目前只在 `--json` 下生效；不带 `--json` 的 CLI 真跑须显�
 取数与排版交给代码。网页版直接复用同一条管线，不另写流程。
 
 ```
-.venv/Scripts/python.exe scripts/plan_agent.py "题目原文" [--date 2026-10-08]
+.venv/Scripts/python.exe scripts/plan_agent.py "题目原文" --pipeline legacy [--json] [--date 2026-10-08]
     # A 澄清+抽取 → B1 本地读 wiki → B2 取数（POI+秘塔同波，天气+路段排其后）
     # → C 初稿 → D 补查清单 → E 终稿 →（--json 时）F 转 final_plan
     # 默认 4 次 LLM（澄清+抽取/初稿/补查/终稿）；多日题分块失败会再加 1 次按天整理
@@ -273,7 +282,7 @@ curated 目前只在 `--json` 下生效；不带 `--json` 的 CLI 真跑须显�
   于是"9/10 有折线"实际只有 2 条线。**验收数折线要用 `md5(path)` 去重后的条数和 `path_status`，
   不能数"有 path 的条目"。**
   `path_status` 三值：`measured` / `missing` / `cross_city`，城际段本来就测不到，前端要分开写。
-- **终稿成形后还要补腿**（`plan_leg_topup()`，阶段 F 的前半）：`pick_legs` 那条链是在方案成形
+- **终稿成形后还要补腿**（`planning/legs.py` 的 `adjacent_leg_calls()`，legacy 的阶段 F）：`pick_legs` 那条链是在方案成形
   **之前**按台账最近邻铺的，模型自己插进来的餐饮/住宿与"从到达枢纽出发的那一段"从来不在里面——
   宁波实测 11 条交通段有 5 条根本没发过请求，**加外部额度治不了这个**。
   做法：读交通段自己写的"甲→乙"，两端都能 `resolve_ref` 出台账坐标、又没测过的才发
@@ -298,7 +307,8 @@ curated 目前只在 `--json` 下生效；不带 `--json` 的 CLI 真跑须显�
 
 `webapp/server.py` 是薄后端（FastAPI，只跑在 `127.0.0.1:8300`，**无鉴权，不要挂公网**），
 只做四件事：跑管线出 JSON、保存/读取本地修订、下发地图 JS key、托管 `webapp/static/`。
-规划逻辑一律 `import plan_agent` 复用 `run_plan()`，**不要在 webapp 里另写一份流程**。
+规划逻辑一律从 `planning.pipeline` 导入 `run_plan()` 复用（不要在 webapp 里另写一份流程）；
+澄清用 `planning.llm.clarify` 与 `NEEDS_DEFAULTS`，落盘用 `planning.pipeline.save_plan`。
 
 ```
 E:\code\LLM-guide-agent\.venv\Scripts\python.exe -m uvicorn webapp.server:app --port 8300

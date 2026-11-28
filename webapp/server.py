@@ -34,7 +34,9 @@ import sys
 
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(REPO_ROOT / "mcp"))
-import plan_agent as pa  # noqa: E402  （导入时已加载仓库根 .env）
+# 导入 planning.runtime 时已加载仓库根 .env；管线实现全在 planning 包内。
+from planning.llm import NEEDS_DEFAULTS, clarify  # noqa: E402
+from planning.pipeline import run_plan, save_plan  # noqa: E402
 
 # 网页用户手滑连点比 CLI 贵，这一条只作用于 web 入口，不改 CLI 默认（第 5 节）。
 # 软上限要盖住"取数面 + 路段 + 补查"三段：24 时主波 13 条 POI + 天气 + 7 条路段就见底了，
@@ -48,7 +50,7 @@ SID_RE = re.compile(r"^[0-9a-f]{8,32}$")   # 会话 id 只收十六进制，路�
 app = FastAPI(title="LLM-guide-agent webapp", docs_url=None, redoc_url=None)
 
 # 一次只让一个规划在跑：单次规划内部自己有并发，两个任务同时跑就会把高德个人 key
-# 的并发额度（实测上限 3，见 plan_agent.run_calls 的注释）吃满。本地自用不需要并行。
+# 的并发额度（实测上限 3，见 planning/tools.py 的注释）吃满。本地自用不需要并行。
 EXECUTOR = cf.ThreadPoolExecutor(max_workers=1)
 # 追问只花 1~2 秒（一次 LLM，不碰高德），不能排在 20 秒的规划任务后面，所以另开一个小池。
 CHAT_EXECUTOR = cf.ThreadPoolExecutor(max_workers=2)
@@ -98,12 +100,12 @@ def plan_path(plan_id: str) -> Path:
 
 
 def run_job(job: dict) -> None:
-    """在 EXECUTOR 线程里跑一遍管线。plan_agent 内部自己开线程池取数，
-    所以这里绝不能把它丢进事件循环线程（第 5 节说的不要 asyncio.run）。"""
+    """在 EXECUTOR 线程里跑一遍管线。planning 内部自己开线程池取数，
+    所以这里绝不能把它丢进事件循环线程。"""
     job["state"] = "running"
     job["started"] = time.perf_counter()
     try:
-        res = pa.run_plan(
+        res = run_plan(
             job["question"],
             date=job["date"],
             needs=job.get("needs"),
@@ -145,7 +147,7 @@ def run_job(job: dict) -> None:
     plan = res["plan"]
     job["result"] = plan
     # degraded 的方案也落盘：前端要能按 Markdown 原文显示它，历史页据此也能复盘。
-    job["plan_file"] = str(pa.save_plan(plan).relative_to(REPO_ROOT))
+    job["plan_file"] = str(save_plan(plan).relative_to(REPO_ROOT))
     job["state"] = "done"
 
 
@@ -264,15 +266,15 @@ async def api_chat(req: ChatRequest) -> dict:
     chat.setdefault("date", None)
     try:
         clr = await asyncio.get_running_loop().run_in_executor(
-            CHAT_EXECUTOR, pa.clarify, list(chat["turns"]), chat["date"], "off")
-    except SystemExit as exc:      # 缺 LLM key 时 plan_agent 用 SystemExit 说话
+            CHAT_EXECUTOR, clarify, list(chat["turns"]), chat["date"], "off")
+    except SystemExit as exc:      # 缺 LLM key 时 planning.llm 用 SystemExit 说话
         raise HTTPException(500, f"配置缺失：{exc}")
     except Exception as exc:
         raise HTTPException(500, f"{type(exc).__name__}: {exc}"[:300])
 
     chat["last"] = {"ready": clr["ready"], "missing": clr["missing"],
                     "questions": clr["questions"], "filled": clr["filled"],
-                    "needs": {**pa.NEEDS_DEFAULTS, **clr["needs"]}}
+                    "needs": {**NEEDS_DEFAULTS, **clr["needs"]}}
     chat["updated"] = datetime.now().isoformat(timespec="seconds")
     CHATS_DIR.mkdir(parents=True, exist_ok=True)
     chat_path(chat["sid"]).write_text(json.dumps(chat, ensure_ascii=False, indent=2) + "\n",

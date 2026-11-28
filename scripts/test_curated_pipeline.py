@@ -5,8 +5,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import plan_agent as pa
 from planning.experts import hospitality_for_day, parse_curation
+from planning.geo import km_between
 from planning.quality import correct_item_types, repair_opening
 from planning.orchestrator import run_curated_plan
 from planning.schedule import schedule_day
@@ -31,7 +31,7 @@ def test_selection():
     selected, warnings = parse_curation({"selected": [{"candidate_id": "动漫馆"},
         {"candidate_id": "虚构点"}, {"candidate_id": "午间餐厅"}]}, POIS, {"must_visit": ["老街"]}, 4)
     assert selected == ["老街", "动漫馆"] and len(warnings) == 2
-    selected = hospitality_for_day(["动漫馆", "老街"], POIS, pa.km_between)
+    selected = hospitality_for_day(["动漫馆", "老街"], POIS, km_between)
     assert selected["hotel"] == "酒店" and selected["lunch"] != selected["dinner"]
     groups = [{"day": 1, "items": [{"name": "老街", "type": "meal", "start_time": "10:00", "end_time": "11:00"},
         {"name": "晚间餐厅", "type": "attraction", "start_time": "11:40", "end_time": "12:30"}]}]
@@ -42,14 +42,19 @@ def test_selection():
 
 
 def test_orchestrator():
+    import planning.orchestrator as orch
     ext = {"pois": POIS, "adcode": "310100", "results": [], "legs": [], "external_count": 0}
-    pa.llm = lambda *a, **k: {"text": json.dumps({"selected": [{"candidate_id": "动漫馆"},
+    orch.llm = lambda *a, **k: {"text": json.dumps({"selected": [{"candidate_id": "动漫馆"},
         {"candidate_id": "老街"}]}), "seconds": 0.1}
-    pa.plan_leg_topup = lambda *a, **k: []
+    orch.adjacent_legs = lambda *a, **k: []
+    orch.run_calls = lambda *a, **k: []   # 零网络：周边搜与核价请求一律不落外部
     marks = []
-    plan = run_curated_plan(pa, {"destination_city": "上海", "days": 1, "themes": ["动漫"],
-                                 "budget_yuan": 500}, "测试", ext, [], "", "2026-11-20", "off", True, 32, marks.append)
+    plan = run_curated_plan(needs={"destination_city": "上海", "days": 1, "themes": ["动漫"],
+                                  "budget_yuan": 500}, question="测试", ext=ext, pages=[],
+                            start_date="2026-11-20", thinking="off", quiet=True,
+                            max_external=32, mark=marks.append)
     assert not plan["degraded"] and plan["days_count"] == 1
+    assert plan["schema_version"] == 2
     assert plan["sources"]["llm_calls"] == 1
     assert all(i["name"] != "虚构点" for i in plan["days"][0]["timeline"])
     assert plan["budget_summary"]["known_total"] > 0

@@ -11,12 +11,17 @@
 
 ```bash
 .venv/Scripts/python.exe scripts/plan_agent.py "从杭州去南京玩两天，预算1500，无特殊偏好" \
-  --date 2026-11-20 --json --pipeline curated --max-external 32 --no-prompt
+  --date 2026-11-20 --max-external 32 --no-prompt
 ```
 
-`--pipeline legacy` 保留旧管线供对照。`TRAVEL_PIPELINE` 可指定 web/CLI 默认值。
-curated 目前只在 `--json` 下生效；不带 JSON 的 CLI 真跑须显式 `--pipeline legacy`。
-`scripts/plan_agent.py` 仍是 CLI、共享取数/地理内核与 legacy 的兼容入口，尚未完全物理拆分。
+`--pipeline legacy` 保留旧管线供对照（`--json` 只在这条路径上决定阶段 C 是否结构化）。
+`TRAVEL_PIPELINE` 可指定 web/CLI 默认值。
+curated 是完整默认路径：CLI 不带 `--json` 也直接出 final_plan 并落 `.cache/plans/`。
+2026-11-23 起 `scripts/plan_agent.py` 只是 CLI 入口，实现全部拆进 `scripts/planning/`：
+`runtime`（.env/MCP）、`llm`（模型+澄清）、`wikilib`（B1）、`external`+`tools`（B2）、
+`geo`（距离/分天/开放路径）、`context`（上下文装配）、`orchestrator`（curated 编排）、
+`legs`（折线/补腿）、`assemble`（final_plan 适配）、`legacy/`（旧 C/D/E 对照）。
+webapp 从 `planning.pipeline` / `planning.llm` 导入，不再 import plan_agent。
 
 ## 数据与质量
 
@@ -24,7 +29,7 @@ curated 目前只在 `--json` 下生效；不带 JSON 的 CLI 真跑须显式 `-
 
 - `models.py`：需求、候选、草稿、时间线、预算与质量报告；旧交付字段保持兼容。
 - `experts.py` / `orchestrator.py`：候选策展和共享状态编排；LLM 只能引用真实候选 ID。
-- `routing.py` / `schedule.py`：复用 farthest-point、开放路径、坐标终审与实际相邻路段。
+- `routing.py` / `schedule.py`：策展后纯几何分天（geo 内核）、保守排程与实际相邻路段。
 - `quality.py` / `audit.py`：类别、重复、营业窗口、时间等语义检查，不以 `degraded=false` 当合格。
 - `budget.py`：已知至少金额 + 待询价条目；unknown 不等于免费，餐饮为人均、酒店为每晚；
   当前按 1 人合计，`party_size` 未接入 Web 与最终预算。
@@ -67,15 +72,15 @@ curated 目前只在 `--json` 下生效；不带 JSON 的 CLI 真跑须显式 `-
 
 在原有 `days[].timeline`、天气和 `sources` 之外新增：
 
-- `schema_version` / `revision` / `item_id`：版本与条目标识；新方案是否标 v2 需以实际产物为准，
-  不把模型类默认值当成所有旧产物的版本。
+- `schema_version` / `revision` / `item_id`：版本与条目标识。2026-11-23 起新方案由
+  `budget.enrich_plan` 显式打 `schema_version=2`；旧历史读取时内存适配，版本靠字段推断，不回写。
 - `budget_summary`：`categories`、`known_total`、`unknown_item_ids`、`target`、`over_budget`；
   每类有 `known_subtotal/unknown_item_ids`，未知不等于 0。
 - `quality`：`schema_valid/feasible/issues[{code,severity,message,day,item_id}]`。
 - `edit_candidates`：本次策展台账中可用于前端替换的真实候选，不是服务端白名单。
 - `days[]`：保留 `sights/route_km/detour_ratio/route_note`；折返比是诊断指标，不是否决门。
 - `sources`：可含 `agent_runs/repairs/curation_warnings/gap_asks/sight_trim` 与原有 failures/用量。
-  curated 不带 needs 时当前 `llm_calls` 少算澄清一次，未修复前不作严格成本口径。
+  2026-11-23 起 curated 的 `llm_calls` 为 A（澄清/抽取）+ C（策展）的真实合计，澄清那次也计入。
 
 ## 已验收与边界
 
