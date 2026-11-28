@@ -122,6 +122,12 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
                            thinking, quiet)
     plan["sources"]["agent_runs"] = [{"agent": "AttractionCurator", "selected": len(selected),
                                       "seconds": llm_result["seconds"]}]
+    # 核价查询真正发出去的清单要留在产物里：判断"没查 / 查不到"直接看这份，
+    # 不靠重跑。与 legacy 的 sources.gap_asks 同一口径（工具 + 参数截 160 字）。
+    if ext.get("gap_asks"):
+        plan["sources"]["gap_asks"] = [
+            {"tool": g["tool"], "args": json.dumps(g["args"], ensure_ascii=False)[:160]}
+            for g in ext["gap_asks"]]
     plan["sources"]["repairs"] = repairs
     plan["sources"]["curation_warnings"] = warnings
     plan["edit_candidates"] = [{"candidate_id": name, "name": name,

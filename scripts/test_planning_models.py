@@ -84,9 +84,34 @@ def test_party_size():
     assert enrich_plan(solo)["budget_summary"]["known_total"] == 50 + 30 + 200 + 100
 
 
+def test_extract_price():
+    import json as _json
+    from planning.evidence import extract_price
+    # 真实秘塔返回是三层嵌套：webpages 藏在 data.content[0].text 的 JSON 字符串里。
+    inner = {"webpages": [{"title": "总统府门票", "snippet": "南京总统府门票 35 元/人，需预约"}]}
+    nested = {"ok": True, "data": {"content": [{"type": "text", "text": _json.dumps(inner, ensure_ascii=False)}]}}
+    r = extract_price("总统府", "attraction", [("metaso_web_search", {"q": "南京 总统府 门票 官方 价格"}, nested)])
+    assert r and r["value"] == 35, f"嵌套结构应解出 35，实际 {r}"
+    # "需预约"里的"约"不是模糊报价，不该加参考价前缀。
+    assert not r["text"].startswith("参考价："), f"预约不应误标参考价：{r['text'][:20]}"
+    # 模糊报价（约/参考/起/均价）仍采用，但标注"参考价："。
+    vague = {"ok": True, "data": {"content": [{"type": "text", "text": _json.dumps(
+        {"webpages": [{"title": "明孝陵", "snippet": "明孝陵景区门票约 70 元"}], "total": 1}, ensure_ascii=False)}]}}
+    r2 = extract_price("明孝陵景区", "attraction", [("metaso_web_search", {"q": "明孝陵景区 门票"}, vague)])
+    assert r2 and r2["value"] == 70 and r2["text"].startswith("参考价："), f"模糊报价应带参考价前缀，实际 {r2}"
+    # 扁平结构（data.webpages）仍兼容。
+    flat = {"ok": True, "data": {"webpages": [{"title": "总统府", "snippet": "总统府门票 35 元"}]}}
+    assert extract_price("总统府", "attraction", [("metaso_web_search", {"q": "总统府 门票"}, flat)])["value"] == 35
+    # 酒店要"每晚/房价"口径；无价格数字返回 None。
+    assert extract_price("某酒店", "hotel", [("metaso_web_search", {"q": "某酒店 每晚 房价"}, flat)]) is None
+    free = {"ok": True, "data": {"webpages": [{"title": "玄武湖", "snippet": "玄武湖景区免费开放"}]}}
+    assert extract_price("玄武湖景区", "attraction", [("metaso_web_search", {"q": "玄武湖景区 门票"}, free)])["value"] == 0
+
+
 if __name__ == "__main__":
     test_models()
     test_opening()
     test_audit()
     test_party_size()
-    print("4 组契约与审计测试通过")
+    test_extract_price()
+    print("5 组契约与审计测试通过")
