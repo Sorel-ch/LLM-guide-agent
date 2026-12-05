@@ -41,6 +41,86 @@ def test_selection():
     assert groups[0]["items"][1]["name"] == "午间餐厅"
 
 
+def test_orchestrator_with_introductions():
+    import planning.orchestrator as orch
+    saved = (orch.llm, orch.adjacent_legs, orch.run_calls, orch.collect_wiki_sources)
+    calls = []
+    page = {"webpages": [{"title": "动漫馆攻略", "snippet": "动漫馆门票 20 元"}]}
+    payload = {"ok": True, "data": {"content": [{"type": "text", "text": json.dumps(page)}]}}
+    ext = {"pois": POIS, "adcode": "310100", "legs": [], "external_count": 0,
+           "results": [("metaso_web_search", {"q": "上海 动漫馆 门票"}, payload)]}
+
+    def fake_llm(messages, **kwargs):
+        calls.append(messages)
+        if "introductions" in messages[0]["content"]:
+            return {"text": json.dumps({"introductions": [
+                {"name": "动漫馆", "text": "一段 wiki 景点介绍。"},
+                {"name": "老街", "text": "另一段 wiki 景点介绍。"}]}),
+                    "seconds": 0.1}
+        return {"text": json.dumps({"selected": [{"candidate_id": "动漫馆"},
+            {"candidate_id": "老街"}]}), "seconds": 0.1}
+
+    try:
+        orch.llm = fake_llm
+        from planning import introductions
+        original_intro_llm = introductions.llm
+        introductions.llm = fake_llm
+        orch.adjacent_legs = lambda *a, **k: []
+        orch.run_calls = lambda *a, **k: []
+        orch.collect_wiki_sources = lambda *a, **k: {
+            "动漫馆": {"path": "wiki/pois/动漫馆.md", "title": "动漫馆", "content": "动漫馆的 wiki 原始介绍，展品丰富。"},
+            "老街": {"path": "wiki/pois/老街.md", "title": "老街", "content": "老街的 wiki 原始介绍，保留传统建筑。"}}
+        plan = run_curated_plan(needs={"destination_city": "上海", "days": 1, "themes": ["动漫"],
+                                      "budget_yuan": 500}, question="测试", ext=ext, pages=[],
+                                start_date="2026-11-20", thinking="off", quiet=True,
+                                max_external=32, mark=lambda _: None)
+        assert "days" in plan, plan
+        item = next(i for i in plan["days"][0]["timeline"] if i["name"] == "动漫馆")
+        assert item["tip"] == "一段 wiki 景点介绍。", item
+        assert item["cost"] == 20 and item["price_source"] == "metaso"
+        assert item["source"] == "wiki" and item["intro_source"] == "wiki/pois/动漫馆.md"
+        assert plan["sources"]["introductions"]["generated"] == 2
+        assert len(calls) == 2
+    finally:
+        orch.llm, orch.adjacent_legs, orch.run_calls, orch.collect_wiki_sources = saved
+        introductions.llm = original_intro_llm
+
+
+def test_cross_city_matching():
+    from planning.introductions import match_entry, collect_wiki_sources, generate_introductions
+    positives = [
+        ("宽窄巷子·宽厂", "成都", {"宽窄巷子": "宽窄巷子是由三条老街和宅院组成的历史文化区。"}, "宽窄巷子"),
+        ("杜甫草堂-茅屋故居", "成都", {"杜甫草堂": "杜甫草堂是纪念杜甫的古典园林。"}, "杜甫草堂"),
+        ("成都武侯祠博物馆", "成都", {"武侯祠": "武侯祠是三国遗迹博物馆。"}, "武侯祠"),
+        ("春熙路步行街", "成都", {"春熙路": "春熙路是成都繁华的商业街。"}, "春熙路"),
+        ("上海豫园", "上海", {"豫园": "豫园是明朝时期的私人花园。"}, "豫园"),
+        ("东方明珠广播电视塔", "上海", {"东方明珠电视塔": "东方明珠电视塔位于浦东陆家嘴。"}, "东方明珠电视塔"),
+        ("陆家嘴中心", "上海", {"陆家嘴": "陆家嘴是上海金融中心。"}, "陆家嘴"),
+        ("宁波博物院", "宁波", {"宁波博物馆": "宁波博物馆是一座综合性博物馆。"}, "宁波博物馆"),
+    ]
+    for name, city, entries, expected in positives:
+        assert match_entry(name, entries, city)[0] == expected, name
+    # 防错配：主景点/子景点歧义、不同分馆、整座城墙与复合名都不能硬配。
+    assert match_entry("南京城墙台城景区", {"南京城墙": "整座城墙。"}, "南京") is None
+    assert match_entry("南京市博物馆", {"朝天宫": "历史建筑群。"}, "南京") is None
+    assert match_entry("宁波博物院", {"宁波": "宁波城市介绍。"}, "宁波") is None
+    assert match_entry("汉庭酒店(北京站店)", {"汉庭酒店(上海站店)": "别家分店。"}, "北京") is None
+    assert match_entry("武侯祠锦里中心", {"武侯祠": "祠堂。", "锦里古街": "街巷。"}, "成都") is None
+    assert match_entry("天一阁·月湖", {"天一阁": "藏书楼。", "月湖": "月湖公园。"}, "宁波") is None
+    assert match_entry("宽窄巷子·其它街区", {"宽窄巷子": "历史街区。"}, "成都") is None
+    assert match_entry("沈氏园", {"沈园": "浙江省文物保护单位。"}, "绍兴")[0] == "沈园"
+    city = "| see | 南京博物院 | 1 | 2 | 3 | 4 | - |\n| see | 秋瑾故居 | 1 | 2 | 3 | 4 | 全国重点文物保护单位 |\n"
+    src = collect_wiki_sources(["南京博物院", "秋瑾故居"], ["wiki/cities/南京.md"],
+        search=lambda *a, **k: {"data": {"results": []}},
+        read_pages=lambda paths: {"data": {"pages": [{"meta": {"path": paths[0]}, "content": city}]}})
+    assert src["南京博物院"]["content"] == "" and not src["南京博物院"]["sufficient"]
+    assert not src["秋瑾故居"]["sufficient"]
+    _, report = generate_introductions(["南京博物院", "秋瑾故居"], [], thinking="off", sources=src)
+    assert report["entry_without_body"] == ["南京博物院"]
+    assert report["insufficient"] == ["南京博物院", "秋瑾故居"]
+    assert report["llm_calls"] == 0 and report["generated"] == 0
+
+
 def test_orchestrator():
     import planning.orchestrator as orch
     ext = {"pois": POIS, "adcode": "310100", "results": [], "legs": [], "external_count": 0}
@@ -48,6 +128,7 @@ def test_orchestrator():
         {"candidate_id": "老街"}]}), "seconds": 0.1}
     orch.adjacent_legs = lambda *a, **k: []
     orch.run_calls = lambda *a, **k: []   # 零网络：周边搜与核价请求一律不落外部
+    orch.collect_wiki_sources = lambda *a, **k: {}
     marks = []
     plan = run_curated_plan(needs={"destination_city": "上海", "days": 1, "themes": ["动漫"],
                                   "budget_yuan": 500}, question="测试", ext=ext, pages=[],
@@ -63,10 +144,31 @@ def test_orchestrator():
 if __name__ == "__main__":
     test_selection()
     test_orchestrator()
+    test_orchestrator_with_introductions()
+    test_cross_city_matching()
+    from planning.introductions import collect_wiki_sources, generate_introductions, match_entry
+    city = "| see | 台城 | 1 | 2 | 3 | 4 | 台城位于玄武湖南岸，是南京古城墙保存较完整的一段，可以登城观赏湖光山色。 |\n"
+    assert match_entry("南京城墙台城景区", {"台城": "台城位于玄武湖南岸。"})
+    assert match_entry("南京城墙台城景区", {"南京城墙": "整座城墙。"}) is None
+    assert match_entry("南京市博物馆", {"朝天宫": "历史建筑群。"}) is None
+    def search(name, limit=5):
+        return {"data": {"results": []}}
+    def read(paths):
+        return {"data": {"pages": [{"meta": {"path": paths[0]}, "content": city}]}}
+    src = collect_wiki_sources(["台城"], ["wiki/cities/南京.md"], search=search, read_pages=read)
+    assert src["台城"]["path"] == "wiki/cities/南京.md"
+    intro, report = generate_introductions(["台城"], [], thinking="off", sources=src,
+        llm_call=lambda *a, **k: {"text": '{"introductions":[{"name":"台城","text":"看城墙与湖景。"}]}'})
+    assert intro == {"台城": "看城墙与湖景。"} and report["llm_calls"] == 1
+    empty, report = generate_introductions(["未知景点"], [], thinking="off", sources={})
+    assert not empty and report["llm_calls"] == 0
+    failed, report = generate_introductions(["台城"], [], thinking="off", sources=src,
+        llm_call=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("模型不可用")))
+    assert not failed and report["llm_calls"] == 1 and "warning" in report
     day = {"day": 1, "items": [{"name": "杭州→南京", "type": "transit"},
            {"name": "景点", "type": "attraction"}, {"name": "午餐", "type": "meal"},
            {"name": "晚餐", "type": "meal"}]}
     schedule_day(day, [])
     assert day["items"][0]["start_time"] == "07:30" and day["items"][0]["end_time"] == "09:00"
     assert day["items"][2]["start_time"] == "11:30" and day["items"][3]["start_time"] == "17:00"
-    print("3 组策展编排测试通过")
+    print("6 组策展与景点介绍测试通过")

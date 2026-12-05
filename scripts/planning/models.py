@@ -139,6 +139,8 @@ class TimelineItem(OutputModel):
     transport: str | None = None
     cost: int | None = None
     tip: str | None = None
+    intro_source: str | None = None
+    price_source: str | None = None
     photo: str | None = None
     path: list[list[float]] | None = None
     path_status: PathStatus | None = None

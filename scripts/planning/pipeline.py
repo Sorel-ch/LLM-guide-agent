@@ -116,14 +116,14 @@ def run_plan(question: str, *, date: str | None = None, needs: dict | None = Non
         plan = run_curated_plan(needs=needs, question=question, ext=ext, pages=pages,
                                 start_date=start_date, thinking=thinking, quiet=quiet,
                                 max_external=max_external, mark=mark)
-        # llm_calls 是 A（澄清/抽取）+ C（策展）的真实合计；以前这里硬写 1，
-        # 无 needs 时漏算了澄清那次，不能拿它做严格成本验收。
-        plan["sources"]["llm_calls"] = llm_calls + 1
+        # A（澄清/抽取）+ C（策展）+ 景点介绍的真实合计；介绍没有原文时不调用。
+        total_llm = llm_calls + 1 + plan["sources"].get("introductions", {}).get("llm_calls", 0)
+        plan["sources"]["llm_calls"] = total_llm
         plan["sources"]["seconds"] = round(time.perf_counter() - t_start, 1)
         return {"needs": needs, "start_date": start_date, "wiki_pages": pages,
                 "wiki_text": wiki_text, "ext": ext, "context": context, "draft": "",
                 "final": json.dumps({"days": plan.get("days", [])}, ensure_ascii=False),
-                "gap": None, "trace": trace, "llm_calls": llm_calls + 1,
+                "gap": None, "trace": trace, "llm_calls": total_llm,
                 "external_calls": ext["external_count"],
                 "seconds": time.perf_counter() - t_start, "plan": plan}
 

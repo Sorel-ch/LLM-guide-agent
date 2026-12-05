@@ -17,6 +17,7 @@ from .external import POI_SHOW_FIELDS, collect_pois
 from .geo import km_between
 from .legs import leg_index
 from .llm import llm
+from .introductions import collect_wiki_sources, generate_introductions
 from .quality import correct_item_types, repair_opening, validate_groups
 from .routing import order_selected
 from .schedule import adjacent_legs, fill_transit, schedule_day
@@ -104,7 +105,7 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
                 if fact:
                     item["cost"] = fact["value"]
                     item["source"] = "metaso"
-                    item["tip"] = fact["text"]
+                    item["price_source"] = "metaso"
     topup = adjacent_legs(groups, ext["pois"], ext.get("adcode"), needs["destination_city"])
     if topup:
         results = run_calls(topup, quiet)
@@ -122,6 +123,28 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
                            thinking, quiet)
     plan["sources"]["agent_runs"] = [{"agent": "AttractionCurator", "selected": len(selected),
                                       "seconds": llm_result["seconds"]}]
+    for day in plan.get("days", []):
+        for item in day["timeline"]:
+            if item["type"] == "attraction":
+                item["tip"] = ""
+                item["intro_source"] = None
+                item["price_source"] = "metaso" if item.get("source") == "metaso" else None
+    intro_sources = collect_wiki_sources(selected, pages)
+    intros, intro_report = generate_introductions(selected, pages, thinking=thinking,
+                                                  sources=intro_sources)
+    for day in plan.get("days", []):
+        for item in day["timeline"]:
+            if item["type"] != "attraction":
+                continue
+            item["tip"] = intros.get(item["name"], "")
+            item["intro_source"] = intro_sources.get(item["name"], {}).get("path")
+            if item["intro_source"]:
+                item["source"] = "wiki"
+    plan["sources"]["introductions"] = intro_report
+    if intro_report.get("warning"):
+        warnings.append(intro_report["warning"])
+    if intros:
+        mark(f"C 景点介绍   参考 wiki 生成 {len(intros)} 段")
     # 核价查询真正发出去的清单要留在产物里：判断"没查 / 查不到"直接看这份，
     # 不靠重跑。与 legacy 的 sources.gap_asks 同一口径（工具 + 参数截 160 字）。
     if ext.get("gap_asks"):

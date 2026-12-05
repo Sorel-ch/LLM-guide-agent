@@ -54,6 +54,9 @@ def revise_plan(raw: dict[str, Any], base_revision: int,
                 raise ValueError("候选必须包含坐标和合法类别")
             item.name = replacement["name"]
             item.type = replacement["type"]
+            item.tip = ""
+            item.intro_source = None
+            item.price_source = None
             item.location = Location.model_validate(replacement["location"])
             item.photo = replacement.get("photo")
             item.rating = replacement.get("rating")
