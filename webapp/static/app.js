@@ -309,7 +309,9 @@ function detailRows(it) {
   rows.push(["参考费用", it.cost == null ? '<span style="color:var(--warn)">待核实</span>'
     : `${Number(it.cost).toFixed(0)} 元`]);
   if (it.rating) rows.push(["高德评分", esc(it.rating)]);
-  rows.push(["来源", `<b>${esc(it.source || "none")}</b>${it.location
+  const src = it.intro_source || it.price_source || it.source || "none";
+  rows.push(["来源", `<b>${esc(src)}</b>${it.intro_source
+    ? " ｜ 景点介绍据 wiki 原文生成" : ""}${it.location
     ? ` ｜ 坐标 ${Number(it.location.lng).toFixed(5)}, ${Number(it.location.lat).toFixed(5)}`
     : " ｜ 无坐标"}`]);
   if (it.path && it.path.length) rows.push(["实测折线", `${it.path.length} 个点`]);

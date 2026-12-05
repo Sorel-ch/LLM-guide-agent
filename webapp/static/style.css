@@ -1004,10 +1004,6 @@ input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px 
   font-size: 12px;
   line-height: 1.65;
   color: var(--ink-2);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
 }
 .stop-row .stop-summary:only-child { margin-top: 1px; }
 .stop-warning {

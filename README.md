@@ -10,7 +10,7 @@
 - **命令行可直接跑管线**（[scripts/plan_agent.py](scripts/plan_agent.py)，薄 CLI 入口，
   实现在 [scripts/planning/](scripts/planning/)）：支持交互追问、离线预演、
   curated 直接出结构化 `final_plan`；耗时取决于取数、模型与缓存，不能按旧样本作固定承诺。
-- **不依赖 Cline 或其他外部 agent 客户端**：澄清、取数顺序、模型调用、结果落盘都在本仓库内完成。
+- **不依赖外部 agent 客户端**：澄清、取数顺序、模型调用、结果落盘都在本仓库内完成。
   `.mcp.json` 里的 MCP server 现在是可选的对外集成面，不是运行前提。
 - **`wiki/` 与 `raw/` 对 agent 只读**：规划时只查不改。知识库由人工维护并提交，
   不再有 Ingest / 自动写页流程。
@@ -83,10 +83,12 @@ E:\code\LLM-guide-agent\.venv\Scripts\python.exe -m uvicorn webapp.server:app --
 - "离线预演"只列外部调用清单：**0 次外部请求**（请求没带 `needs` 时仍会花 1 次 LLM 抽需求）。
 - 界面是暖纸 + 陶土红的行程单风格，含分批入场、详情展开与地图折线动效；
   系统开启"减少动态效果"时自动降级。
-- 规划结果包含封面、地图、逐日时间线、可展开的条目详情、分类预算、质量提示与来源清单；
+- 景点卡片的短介绍由模型依据 wiki 原文生成，详情标注来源页；没有足够原文时留空，
+  不用网络搜索摘要代替。门票价格仍单独来自本次网络核价。
   跑成功的方案落在 `.cache/plans/`，历史页可回看最近 20 条。
 - 网页编辑支持移动、删除和候选替换，保存为 `.cache/revisions/` 新修订；
   时间/备注操作目前只在 API 提供。编辑不调用 LLM 或外部接口，不自动重排或补测路线。
+- 规划结果包含封面、地图、逐日时间线、可展开的条目详情、分类预算、质量提示与来源清单；
 - 支持 JSON、文字 PNG 与浏览器打印 PDF；PNG 不含动态地图和跨域照片。
 - 网页走 Query 路径，不写 `wiki/`、`raw/`；现行接口与字段契约见
   [docs/refactor-v2.md](docs/refactor-v2.md)，[docs/frontend-plan.md](docs/frontend-plan.md) 保留 v1 记录。
