@@ -152,10 +152,14 @@ Query **没有写库分支**：不建页、不改页、不动 `index.md`/`log.md
 默认 `run_plan()` 走 `scripts/planning/pipeline.py` → `orchestrator.py`：
 A 澄清/B1 wiki/B2 共享取数保持不变，随后只让 LLM 从真实候选 ID 做景点语义策展，
 代码负责分天、餐宿、相邻路段、排程、营业冲突、预算与校验。
-带 `needs` 时正常为 1 次 LLM（另有澄清则再加 1 次）；`--pipeline legacy` 只作旧行为对照。
+景点卡片文字由 `introductions.py` 按已选景点读取 wiki 原文，再由 1 次批量 LLM 生成短介绍；
+名称归一只允许有限别名且必须唯一命中；不通用拆 `-`/`·`（天一阁·月湖不能拆成天一阁）。
+原文不足或调用失败时留空，**不得用秘塔核价摘要回填**。介绍与价格分别记录
+`intro_source` / `price_source`，秘塔只负责核价。带 `needs` 时正常为 2 次 LLM
+（另有澄清则再加 1 次）；`--pipeline legacy` 只作旧行为对照。
 **curated 是完整默认路径**：CLI 不带 `--json` 也直接出 final_plan 并落盘；
-`--offline` 会按所选管线打印各自的文案（curated 说明"澄清+策展 2 次 LLM、其余代码执行"）。
-`sources.llm_calls` 已修为 A+C 的真实合计（澄清那次也计入），可用于成本验收；
+`--offline` 会按所选管线打印各自的文案（curated 说明"澄清+策展+wiki 介绍，其余代码执行"）。
+`sources.llm_calls` 是 A+C+wiki 介绍的真实合计（澄清那次也计入），可用于成本验收；
 新方案统一 `schema_version=2`（`budget.enrich_plan` 显式打标），历史文件读取时内存适配不回写。
 
 **模块地图**（2026-11-23 把 2408 行的 plan_agent.py 拆完）：
@@ -163,7 +167,8 @@ A 澄清/B1 wiki/B2 共享取数保持不变，随后只让 LLM 从真实候选 
 `runtime`（.env/MCP 导入）、`llm`（模型调用+澄清）、`wikilib`（B1）、
 `external`+`tools`（B2 取数与执行）、`geo`（距离/分天/开放路径）、
 `context`（台账与【建议顺序】装配）、`orchestrator`（curated 编排）、
-`legs`（折线回查/补腿）、`assemble`（final_plan 适配）、`legacy/`（旧 C/D/E 对照）。
+`introductions`（wiki 景点介绍）、`legs`（折线回查/补腿）、`assemble`（final_plan 适配）、
+`legacy/`（旧 C/D/E 对照）。
 webapp 从 `planning.pipeline` 导入 `run_plan`/`save_plan`，从 `planning.llm` 导入
 `clarify`/`NEEDS_DEFAULTS`，不再 import plan_agent。
 新模块职责、编辑/导出与验收记录见 `docs/refactor-v2.md`。
