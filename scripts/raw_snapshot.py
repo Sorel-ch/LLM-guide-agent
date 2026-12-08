@@ -24,8 +24,7 @@ def main() -> int:
         "get_amap_poi_search": travel_mcp.get_amap_poi_search,
         "get_amap_input_tips": travel_mcp.get_amap_input_tips,
         "get_amap_direction": travel_mcp.get_amap_direction,
-        "metaso_web_search": travel_mcp.metaso_web_search,
-        "metaso_web_reader": travel_mcp.metaso_web_reader,
+        "qianfan_web_search": travel_mcp.qianfan_web_search,
     }
 
     if len(sys.argv) < 2 or sys.argv[1] == "--list":
@@ -66,7 +65,7 @@ def main() -> int:
     if not ok:
         print(f"error_code={payload.get('error_code')} error_msg={payload.get('error_msg')}")
         return 1
-    if name.startswith("metaso"):
+    if name.startswith("metaso") or name.startswith("qianfan"):
         text = json.dumps(payload, ensure_ascii=False)
         print(f"payload_chars={len(text)}")
     return 0

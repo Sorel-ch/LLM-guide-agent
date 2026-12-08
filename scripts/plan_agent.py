@@ -59,7 +59,7 @@ def main() -> int:
     ap.add_argument("--json", action="store_true",
                     help="legacy 对照用：阶段 C 走 JSON 模式出 final_plan；curated 不需要本参数")
     ap.add_argument("--fact", action="append", default=[],
-                    help="补充事实（可重复），用于秘塔不可用时把现查到的城际票价喂给阶段 C")
+                    help="补充事实（可重复），用于网页搜索不可用时把现查到的城际票价喂给阶段 C")
     ap.add_argument("--out", default=".cache/plan_run.md")
     ap.add_argument("--answer", action="append", default=[],
                     help="对上一轮追问的回答（可重复）。终端里直接跑会交互式追问，脚本里用这个续答")
@@ -81,9 +81,9 @@ def main() -> int:
         print(
             f"[offline] 需求夹具：{json.dumps(needs, ensure_ascii=False)}\n"
             f"[offline] 知识库命中 {len(pages)} 页（上限 {WIKI_MAX_PAGES}）：{pages}\n"
-            f"[offline] 取数顺序：全部 POI 检索 + 1 次秘塔"
+            f"[offline] 取数顺序：全部 POI 检索 + 网页搜索（千帆）"
             f"（跨城且 wiki 没写高铁票价时）同波并发 → 1 次天气 + 多日题 1 次住宿周边搜 + 路段若干"
-            f"（秘塔摘要参与选枢纽）"
+            f"（网页摘要参与选枢纽）"
             + (f"；--max-external={args.max_external} 截断 POI" if args.max_external
                else "（--max-external 0=不限）") + "\n"
             f"[offline] POI 检索统一带 show_fields={POI_SHOW_FIELDS}"
@@ -99,7 +99,7 @@ def main() -> int:
                "[offline] curated 默认路径：澄清/抽取 1 次 + 景点策展 1 次 + "
                "wiki 景点介绍 1 次（无原文则跳过），分天/餐宿/排程/核价/补腿全部由代码执行\n") +
             f"注入上下文字符 {len(wiki_text)}")
-        print("[offline] 第一波清单（POI 与秘塔同波并发；天气与路段要等 POI 坐标回来，不列在这里）：")
+        print("[offline] 第一波清单（POI 与网页搜索同波并发；天气与路段要等 POI 坐标回来，不列在这里）：")
         for i, (t_name, t_args) in enumerate(calls, 1):
             print(f"    {i:2d}. {t_name} {json.dumps(t_args, ensure_ascii=False)}")
         return 0

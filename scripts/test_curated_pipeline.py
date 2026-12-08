@@ -80,7 +80,8 @@ def test_orchestrator_with_introductions():
         assert "days" in plan, plan
         item = next(i for i in plan["days"][0]["timeline"] if i["name"] == "动漫馆")
         assert item["tip"] == "一段 wiki 景点介绍。", item
-        assert item["cost"] == 20 and item["price_source"] == "metaso"
+        # 核价一律走千帆，price_source 记数据源而不是页面形状；旧秘塔夹具仍能解析出价。
+        assert item["cost"] == 20 and item["price_source"] == "qianfan"
         assert item["source"] == "wiki" and item["intro_source"] == "wiki/pois/动漫馆.md"
         assert plan["sources"]["introductions"]["generated"] == 2
         assert len(calls) == 2

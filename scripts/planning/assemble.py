@@ -17,6 +17,10 @@ from .geo import (SAME_PLACE_MAX_KM, SIGHTS_MAX_PER_DAY, km_between, open_path,
 from .legs import leg_index, match_leg, split_leg_names
 from .requirements import requirements_snapshot
 
+# 时间线条目 source 的合法值。`metaso` 是旧产物/旧 prompt 的写法，读历史方案时照样认；
+# 新核价写 `web_search`，避免把数据源写死成某一家服务商。
+SOURCE_LABELS = ("wiki", "amap", "metaso", "web_search")
+
 ALL_DAY_RE = re.compile(r"00:00\s*[-–~]\s*24:00")
 
 
@@ -370,7 +374,7 @@ def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: lis
                    "requires_budget_check": bool(seg.get("requires_budget_check")),
                    "location": None, "rating": None, "open_time": None,
                    "verified": src in ("wiki", "amap"),
-                   "source": src if src in ("wiki", "amap", "metaso") else "none"}
+                   "source": src if src in SOURCE_LABELS else "none"}
             # 交通段不做 POI 台账回查：它的 name 是"甲→乙"，模糊匹配会命中终点，
             # 于是给一张交通卡片贴上终点的照片与开放时间。地理信息由 path 承担。
             if row["type"] == "transit":

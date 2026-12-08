@@ -28,7 +28,7 @@ def fmt_min(seconds):
 
 
 def inner_payload(snap):
-    """秘塔把业务 JSON 塞在 data.content[0].text 里，正文类返回则是裸 markdown。"""
+    """旧秘塔把业务 JSON 塞在 data.content[0].text 里，正文类返回则是裸 markdown。"""
     content = ((snap.get("data") or {}).get("content") or [{}])[0].get("text")
     if content is None:
         return snap.get("data")
@@ -38,9 +38,10 @@ def inner_payload(snap):
         return content
 
 
-def dig_metaso(snap, out):
+def dig_web_search(snap, out):
+    """网页搜索快照：千帆工具层已归一成 data.webpages[]，旧秘塔三层嵌套也能解开。"""
     body = inner_payload(snap)
-    if isinstance(body, str):  # metaso_web_reader
+    if isinstance(body, str):  # 旧 metaso_web_reader 正文快照
         lines = body.splitlines()
         heads = [ln for ln in lines if ln.startswith("#")]
         out.append(f"  正文 {len(body)} 字 / {len(lines)} 行，标题结构：")
@@ -62,6 +63,10 @@ def dig_metaso(snap, out):
                         out.append(f"     摘要：{clip(it['snippet'])}")
                     if it.get("summary"):
                         out.append(f"     SUMMARY：{clip(it['summary'], 900)}")
+                    if it.get("content"):
+                        chars = it.get("content_chars")
+                        out.append(f"     正文{f'（原 {chars} 字，已截断）' if chars else ''}："
+                                   f"{clip(it['content'], 600)}")
                 return
         out.append("  keys=" + ", ".join(body.keys()))
 
@@ -122,8 +127,9 @@ def digest(path):
         return out
     out.append(f"  query={clip(json.dumps(snap.get('query'), ensure_ascii=False), 200)}")
     data = snap.get("data") or {}
-    if "metaso" in name or isinstance(data, dict) and "content" in data:
-        dig_metaso(snap, out)
+    if (any(k in name for k in ("metaso", "qianfan"))
+            or isinstance(data, dict) and ("webpages" in data or "content" in data)):
+        dig_web_search(snap, out)
     elif data.get("lives") or data.get("forecasts"):
         dig_weather(data, out)
     elif data.get("pois"):

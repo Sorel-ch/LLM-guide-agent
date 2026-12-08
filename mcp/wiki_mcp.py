@@ -5,7 +5,7 @@
   所以 read_index 默认只给人工维护的导航区，种子页靠 search_pages 按需命中。
 - 一律只读：任何写操作都不在本 server 的能力范围内，路径也被限制在 `wiki/` 内。
 - 页面过了 `valid_until` 或坐标 `unverified` 时，返回值里带 explicitly 的提示，
-  让调用方知道接下来该调高德/秘塔补数，而不是直接采信。
+  让调用方知道接下来该调高德/千帆搜索补数，而不是直接采信。
 """
 
 import functools
@@ -98,7 +98,7 @@ def _page_meta(path: Path, fm: dict[str, str]) -> dict[str, Any]:
     if stale:
         warns.append(
             f"页面已过 valid_until={raw_valid}，门票/营业时间/天气结论视为存疑，"
-            "请调用 get_amap_* 或 metaso_web_search 现场核实后再采信"
+            "请调用 get_amap_* 或 qianfan_web_search 现场核实后再采信"
         )
     if fm.get("coord_status") == "unverified":
         warns.append(
@@ -227,7 +227,7 @@ def read_page(path: str) -> dict[str, Any]:
     """读单个 wiki 页面全文（相对 wiki/ 的路径，如 "pois/天一阁.md"，也接受 "wiki/pois/天一阁.md"）。
 
     返回的 meta.warnings 会告诉你该页是否已过期、坐标是否未核验；
-    有 warnings 时不要直接采信相关字段，应转用高德/秘塔工具现场补数。
+    有 warnings 时不要直接采信相关字段，应转用高德/千帆搜索工具现场补数。
     """
     return _read_page_payload(path)
 

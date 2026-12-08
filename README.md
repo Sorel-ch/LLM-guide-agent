@@ -1,6 +1,6 @@
 # LLM-guide-agent
 
-旅游路线规划 agent：先把需求问全，再用「只读知识库 + 高德/秘塔实时数据」生成带来源的行程单。
+旅游路线规划 agent：先把需求问全，再用「只读知识库 + 高德/千帆网页搜索实时数据」生成带来源的行程单。
 仓库包含规划管线、本地网页版，以及一份可追溯的旅行知识库。
 
 ## 现在的形态
@@ -14,7 +14,7 @@
   `.mcp.json` 里的 MCP server 现在是可选的对外集成面，不是运行前提。
 - **`wiki/` 与 `raw/` 对 agent 只读**：规划时只查不改。知识库由人工维护并提交，
   不再有 Ingest / 自动写页流程。
-- 高德 / 秘塔是个人免费额度：调用按剩余额度分配，并发固定为 2，不做批量补数。
+- 高德 / 百度千帆是个人额度：调用按剩余额度分配，并发固定为 2，不做批量补数。
 
 ## 架构
 
@@ -33,7 +33,7 @@
 ```
 
 知识库只是"背景知识 + 可追溯来源"：票价、营业时间、坐标这类会过期的事实，规划时一律以
-本次高德/秘塔结果为准；`wiki/` 页面上的 `valid_until`、`coord_status` 会通过 `meta.warnings`
+本次高德/千帆搜索结果为准；`wiki/` 页面上的 `valid_until`、`coord_status` 会通过 `meta.warnings`
 提示调用方哪些必须现查。
 
 ## 目录
@@ -44,7 +44,7 @@
 | `scripts/planning/` | 管线全部实现：curated 策展、共享取数/地理内核、排程、预算、校验、修订与 legacy 对照 |
 | `scripts/audit_plans.py` | 既有方案只读质量审计，报告写 `.cache/audits/` |
 | `webapp/` | FastAPI 薄后端 + 无构建单页前端 |
-| `mcp/travel_mcp.py` | 高德 / 秘塔工具（MCP stdio） |
+| `mcp/travel_mcp.py` | 高德 / 千帆网页搜索工具（MCP stdio） |
 | `mcp/wiki_mcp.py` | 只读 wiki 查询工具（MCP stdio） |
 | `wiki/` | 知识页面（城市 / POI / 路线），**只读** |
 | `raw/` | 不可变资料快照，**只增不改不删** |
@@ -65,7 +65,8 @@ uv pip install --python .venv/Scripts/python.exe -r requirements.txt
 需要四组配置，变量名都在 [.env.example](.env.example)：
 
 - `AMAP_API_KEY`：高德「Web 服务」Key（POI / 路线 / 天气）
-- `METASO_API_KEY`：秘塔搜索 Key
+- `QIANFAN_API_KEY`：百度千帆 AI 搜索 Key（`BAIDU_API_KEY` 可作兼容别名）；
+  接口为 `POST https://qianfan.baidubce.com/v2/ai_search/web_search`，查询按 72 单位限长自动截断
 - `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL`：OpenAI Compatible 模型
 - `AMAP_JS_KEY` / `AMAP_JS_SECURITY_CODE`：高德「Web 端 (JS API)」Key，只给前端地图用；
   留空时前端隐藏地图块而不是报错
@@ -137,14 +138,14 @@ E:\code\LLM-guide-agent\.venv\Scripts\python.exe scripts/lint_wiki.py
 
 | 工具 | 用途 |
 |---|---|
-| `metaso_web_search` / `metaso_web_reader` | 网页搜索与正文读取 |
+| `qianfan_web_search` | 网页搜索（百度千帆 AI 搜索，含摘要与可选正文） |
 | `get_amap_weather` | 实况 / 预报天气 |
 | `get_amap_direction` | 驾车 / 公交 / 步行 / 骑行路径与折线 |
 | `get_amap_poi_search` / `get_amap_input_tips` | POI 检索、地点补全 |
 
 `wiki`（[mcp/wiki_mcp.py](mcp/wiki_mcp.py)）——**只读**暴露 `wiki/`，没有任何写操作，
 路径锁死在 `wiki/` 内。四个工具：`read_index` / `search_pages` / `read_page` / `read_pages`。
-规划顺序固定为「先 wiki、再高德/秘塔补数、最后综合」。
+规划顺序固定为「先 wiki、再高德/千帆搜索补数、最后综合」。
 `read_index("seeds")` / `"all"` 会返回十几万字符的种子清单，只有人工巡检才用。
 
 两个 server 的工具返回都是单份紧凑 JSON；`travel` 在 15 分钟内复用同参数结果

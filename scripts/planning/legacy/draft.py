@@ -35,7 +35,7 @@ SYSTEM_PLAN_JSON = (
     "你是行程规划器。依据后面给出的【知识库】【实时数据】，只输出一个 JSON 对象，结构：\n"
     '{"days":[{"day":1,"theme":"当天主题","items":[{"start_time":"HH:MM","end_time":"HH:MM",'
     '"type":"attraction|meal|transit|hotel","name":"","transport":"","cost":55,'
-    '"tip":"","source":"wiki|amap|metaso|none"}]}]}\n'
+    '"tip":"","source":"wiki|amap|web_search|none"}]}]}\n'
     "规则：\n"
     "1. 题目是 N 天就给 N 个 day，day 从 1 连续编号；一日游就一个 day；每天给一个 theme；\n"
     "2. 景点/餐饮/住宿的 name 必须照抄【POI】或【知识库】里出现的名称，不要改写或加简称——"
@@ -60,7 +60,7 @@ SYSTEM_PLAN_JSON = (
     "人均取到就说明数字有依据，这条 tip 里不要再出现\"未实测\"，"
     "只有 cost 填 null 时才写\"未实测\"；\n"
     "5. source：这条的依据出自【知识库】写 wiki，出自【POI】【路段】【天气】写 amap，"
-    "出自【网页摘要】写 metaso，凭空来的写 none；\n"
+    "出自【网页摘要】写 web_search，凭空来的写 none；\n"
     f"6. 严禁解释、严禁 markdown 代码块以外的字符，总长不超过 {PLAN_CHAR_LIMIT} 字，"
     "但题目要求的类别（景点、餐饮、住宿、往返）都要出现。\n"
 )

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 
-from .external import metaso_summaries
+from .external import SEARCH_TOOLS, web_summaries
 from .geo import (LODGING_NAME_RE, SIGHTS_MAX_PER_DAY, SIGHTS_MIN_PER_DAY,
                   km_between, lodging_center, suggest_order, tour_stops)
 from .external import LODGING_KEEP, LODGING_RADIUS_M
@@ -124,10 +124,10 @@ def build_context(needs: dict, wiki_text: str, ext: dict, facts: list[str] | Non
             a_name = coord_names.get(args["origin"], args["origin"])
             b_name = coord_names.get(args["destination"], args["destination"])
             lines.append(f"【路段 {a_name}→{b_name}（{args.get('mode')}）】" + "；".join(summ))
-        if tool_name == "metaso_web_search":
+        if tool_name in SEARCH_TOOLS:
             if payload.get("ok"):
-                lines.append("【网页摘要（秘塔，仅当场有效）】")
-                lines += metaso_summaries(payload)
+                lines.append("【网页摘要（本次现查，仅当场有效）】")
+                lines += web_summaries(payload)
             else:
                 lines.append(f"【网页摘要取数失败】{str(payload.get('error_msg'))[:80]}")
     if facts:
