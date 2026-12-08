@@ -97,6 +97,13 @@ webapp 从 `planning.pipeline` / `planning.llm` 导入，不再 import plan_agen
 - `budget_summary`：`categories`、`known_total`、`unknown_item_ids`、`target`、`over_budget`；
   每类有 `known_subtotal/unknown_item_ids`，未知不等于 0。
 - `quality`：`schema_valid/feasible/issues[{code,severity,message,day,item_id}]`。
+- `requested_days` / `requirements` / `quality_basis`：新方案保留原始需求天数与精简需求快照；
+  `days_count` 只表示实际天数。历史无快照时按 `actual_plan_only` 审计，不宣称满足未知需求。
+- `requirement_coverage`：明确核心饮食偏好按真实最终餐饮名称匹配，未满足会产生 error。
+- `price_evidence`：核价查询、有限摘要、URL、价格口径和 `matched/no_price/no_successful_response/ambiguous`；
+  关联项目价或歧义证据保留但不进已知总价。`requires_budget_check` 标记需预留的未知费用。
+- `degraded`：不可解析或存在质量 error；此时是结构化降级草案，不宜原样执行。
+- 天气按实际行程日期过滤；不覆盖时 `weather_forecast=[]`，预报参考范围与说明仍保留。
 - `edit_candidates`：本次策展台账中可用于前端替换的真实候选，不是服务端白名单。
 - `days[]`：保留 `sights/route_km/detour_ratio/route_note`；折返比是诊断指标，不是否决门。
 - `sources`：可含 `agent_runs/repairs/curation_warnings/gap_asks/sight_trim` 与原有 failures/用量。

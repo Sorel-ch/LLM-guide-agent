@@ -101,7 +101,9 @@ def test_cross_city_matching():
         ("陆家嘴中心", "上海", {"陆家嘴": "陆家嘴是上海金融中心。"}, "陆家嘴"),
         ("宁波博物院", "宁波", {"宁波博物馆": "宁波博物馆是一座综合性博物馆。"}, "宁波博物馆"),
     ]
-    for name, city, entries, expected in positives:
+    for name, city, entries, expected in positives + [
+        ("七里山塘景区", "苏州", {"山塘历史街区": "山塘历史街区保留传统水乡风貌。"}, "山塘历史街区"),
+        ("平江路", "苏州", {"平江历史街区": "平江历史街区沿河而建。"}, "平江历史街区")]:
         assert match_entry(name, entries, city)[0] == expected, name
     # 防错配：主景点/子景点歧义、不同分馆、整座城墙与复合名都不能硬配。
     assert match_entry("南京城墙台城景区", {"南京城墙": "整座城墙。"}, "南京") is None
@@ -180,6 +182,21 @@ def test_requirement_structure_and_preferences():
     fill_transit(cap_groups, [], truncated)
     assert cap_groups[0]["items"][-1]["path_status"] == "missing"
     assert cap_groups[0]["items"][-1]["tip"] == "leg_budget_exhausted"
+    from planning.assemble import weather_rows
+    ext = {"results": [("get_amap_weather", {}, {"ok": True, "data": {"forecasts": [
+        {"reporttime": "2026-12-08", "casts": [{"date": "2026-12-08", "dayweather": "晴",
+        "nightweather": "晴", "nighttemp": 1, "daytemp": 8, "daypower": "1", "nightpower": "1"}]}]}})]}
+    forecast, note = weather_rows(ext, "2026-12-12", "2026-12-14")
+    assert forecast == [] and "未覆盖行程" in note and ext["weather_reference"]["dates"] == ["2026-12-08"]
+    from planning.assemble import build_plan_json
+    assembled = build_plan_json({"destination_city": "上海", "days": 1}, "测试",
+        '{"days":[{"day":1,"items":[{"name":"动漫馆","type":"attraction","source":"amap"}]}]}',
+        {"pois": POIS, "results": [], "external_count": 0}, [], "2026-12-12", 0, 0, "off", True)
+    assert assembled["requested_days"] == 1 and assembled["quality_basis"] == "stored_requirements"
+    missing = build_plan_json({"destination_city": "上海", "days": 1}, "测试",
+        '{"days":[{"day":1,"items":[{"name":"动漫馆","type":"attraction","source":"amap"},{"name":"动漫馆→老街","type":"transit","path_status":"missing"},{"name":"老街","type":"attraction","source":"amap"}]}]}',
+        {"pois": POIS, "results": [], "external_count": 0}, [], "2026-12-12", 0, 0, "off", True)
+    assert missing["days"][0]["timeline"][1]["path_status"] == "missing"
     test_selection()
     test_orchestrator()
     test_orchestrator_with_introductions()
