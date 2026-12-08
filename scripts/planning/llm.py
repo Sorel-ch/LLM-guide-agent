@@ -34,6 +34,7 @@ SYSTEM_EXTRACT = (
       "budget_yuan 没有就填 0；party_size 是同行人数（含自己），题目没提就填 1；"
       "need_intercity_ticket 只要 intercity 为 true 就置 true"
       "（不要等题目明说票价）。"
+      "themes 必须保留用户点名的具体饮食原词，例如火锅不能只概括成美食。"
       "不要输出 JSON 以外的任何字符。"
 )
 

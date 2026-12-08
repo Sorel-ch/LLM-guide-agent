@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 
-from .geo import km_between, lodging_center, same_place, is_transit_stop, tour_stops, _num
+from .geo import km_between, lodging_center, merge_same_place, same_place, is_transit_stop, tour_stops, _num
 from .tools import run_calls
 from .wikilib import wiki_sights
 
@@ -168,6 +168,9 @@ def plan_wave1(needs: dict, wiki_text: str, max_external: int) -> list[tuple[str
     # 排在它后面的酒店检索就整批进不了模型视野（成都实测：上下文里 0 条住宿服务）。
     if (_num(needs.get("days")) or 1) >= 2:
         calls.append(poi_call(f"{city}酒店", city, 5))
+    # 核心饮食原词有独立检索位，不能被泛化的“美食/景点”查询挤掉。
+    for preference in (needs.get("core_food_preferences") or [])[:3]:
+        calls.append(poi_call(f"{city}{preference}", city, 8))
     for th in (needs.get("themes") or [])[:3]:
         calls.append(poi_call(f"{city}{th}", city, 5))
     # 题目没点"美食"也得有餐厅可写：prompt 要求餐饮这一类必须出现，没有台账条目撑着，
@@ -299,21 +302,7 @@ def pick_legs(needs: dict, pois: dict, budget: int, adcode: str | None = None,
         return any(m and (m in n or n in m) for m in must)
 
     def merge_sights(names: list[str]) -> list[str]:
-        """同地点归组，每组只留一个代表。代表先看 must_visit 命中，其次看高德评分。
-        成都实测：30 条台账里 `成都大熊猫繁育研究基地`(4.8) 与 `成都大熊猫博物馆`(4.4) 会并进
-        同一组，按"名字最短"来留会选成博物馆，链条起点就错了——所以用评分，不用长度。"""
-        reps: list[str] = []
-        groups: dict[str, list[str]] = {}
-        for s in names:
-            g = next((r for r in reps if same_place(r, s) or dist(r, s) < 400), None)
-            if g is None:
-                reps.append(s)
-                groups[s] = [s]
-            else:
-                groups[g].append(s)
-        return [sorted(groups[r], key=lambda n: (not hit_must(n),
-                                                 -float(pois[n].get("rating") or 0)))[0]
-                for r in reps]
+        return merge_same_place(names, pois)
 
     sights = merge_sights(sights)
     if not sights:

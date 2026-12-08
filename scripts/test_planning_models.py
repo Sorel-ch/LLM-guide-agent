@@ -58,6 +58,11 @@ def test_audit():
     assert len(enrich_plan(raw)["budget_summary"]["unknown_item_ids"]) == 2
     legacy = audit_plan({"plan_id": "old", "days_count": 1, "days": [{"day": 1, "timeline": []}]})
     assert legacy["unknown"]["sights"] == 1 and "sights_count" not in legacy["issue_counts"]
+    complete = {"plan_id": "full", "days_count": 1, "requested_days": 1,
+                "days": [{"day": 1, "sights": 2, "timeline": [
+                    {"type": "attraction", "name": "A", "cost": 0},
+                    {"type": "attraction", "name": "B", "cost": 0}]}]}
+    assert "empty_day" not in audit_plan(complete)["issue_counts"]
 
 
 def test_party_size():

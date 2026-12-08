@@ -15,6 +15,7 @@ from .external import resolve_ref
 from .geo import (SAME_PLACE_MAX_KM, SIGHTS_MAX_PER_DAY, km_between, open_path,
                   path_km, same_place, _num)
 from .legs import leg_index, match_leg, split_leg_names
+from .requirements import requirements_snapshot
 
 ALL_DAY_RE = re.compile(r"00:00\s*[-–~]\s*24:00")
 
@@ -271,8 +272,7 @@ def day_sights(rows: list[dict]) -> int:
         name = str(r.get("name") or "")
         loc = r.get("location")
         p = {"lon": loc.get("lng"), "lat": loc.get("lat")} if loc else None
-        if any(same_place(name, k) or (p and kp and km_between(p, kp) <= SAME_PLACE_MAX_KM)
-               for k, kp in kept):
+        if any(same_place(name, k) for k, _kp in kept):
             continue
         kept.append((name, p))
     return len(kept)
@@ -341,7 +341,7 @@ def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: lis
                    "start_time": seg.get("start_time"), "end_time": seg.get("end_time"),
                    "transport": seg.get("transport"), "cost": cost,
                    "tip": seg.get("tip"), "photo": None, "path": None,
-                   "path_status": None,
+                   "path_status": seg.get("path_status"),
                    "location": None, "rating": None, "open_time": None,
                    "verified": src in ("wiki", "amap"),
                    "source": src if src in ("wiki", "amap", "metaso") else "none"}
@@ -392,6 +392,9 @@ def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: lis
         "destination": needs.get("destination_city"),
         "origin": needs.get("origin"),
         "days_count": len(out_days),
+        "requested_days": int(needs.get("days") or len(out_days)),
+        "requirements": requirements_snapshot({**needs, "start_date": start}),
+        "quality_basis": "stored_requirements",
         "start_date": start,
         "end_date": out_days[-1]["date"],
         "budget_yuan": needs.get("budget_yuan") or 0,

@@ -40,6 +40,7 @@ class TravelNeeds(InputModel):
     need_intercity_ticket: bool = False
     date: str = ""
     party_size: int = Field(default=1, ge=1, le=20)
+    core_food_preferences: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def derive_trip_shape(self) -> "TravelNeeds":
@@ -180,6 +181,10 @@ class PlanDocument(OutputModel):
     weather_forecast: list[dict[str, Any]] = Field(default_factory=list)
     weather_note: str | None = None
     quality: QualityReport | None = None
+    quality_basis: Literal["stored_requirements", "actual_plan_only"] = "actual_plan_only"
+    requirements: dict[str, Any] | None = None
+    requested_days: int | None = Field(default=None, ge=1, le=30)
+    requirement_coverage: dict[str, Any] = Field(default_factory=dict)
     sources: dict[str, Any] = Field(default_factory=dict)
     days: list[DayPlan] = Field(default_factory=list)
     degraded: bool = False
