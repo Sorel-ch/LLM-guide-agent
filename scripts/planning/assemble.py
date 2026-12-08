@@ -335,7 +335,6 @@ def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: lis
                             "failures": call_failures(ext)}}
     legs = leg_index(ext)
     claimed: set[tuple[str, str]] = set()   # 一条实测折线只能分给一段交通
-    forecast, weather_note = weather_rows(ext, date_used, out_days[-1]["date"] if out_days else date_used)
     extra_llm = 0
     expected = int(needs.get("days") or 0)
     flat = [s for g in groups for s in g["items"]]
@@ -414,6 +413,10 @@ def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: lis
                          "timeline": items, "sights": day_sights(items),
                          **route_quality(items)})
 
+    # 天气按实际行程日期过滤：要等 out_days 落定才知道最后一天是哪天，
+    # 放在建 out_days 之前会读到未赋值变量。
+    forecast, weather_note = weather_rows(ext, date_used,
+                                          out_days[-1]["date"] if out_days else date_used)
     raw_plan = {
         "plan_id": plan_id,
         "question": question,

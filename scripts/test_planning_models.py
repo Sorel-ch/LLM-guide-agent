@@ -168,15 +168,12 @@ def test_price_evidence_and_budget_choice():
     assert chosen["lunch"] != "如院餐厅" and chosen["dinner"] != "如院餐厅"
 
 
-    from planning.evidence import entity_matches
-    return entity_matches(name, text)
-
-
 def entity_matches_public(name, text):
     from planning.evidence import entity_matches
     return entity_matches(name, text)
 
 
+if __name__ == "__main__":
     test_models()
     test_opening()
     test_audit()
