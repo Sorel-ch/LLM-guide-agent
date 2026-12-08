@@ -6,7 +6,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from planning.experts import hospitality_for_day, parse_curation
-from planning.geo import km_between
+from planning.geo import km_between, same_place
+from planning.requirements import preserve_core_preferences
+from planning.routing import order_selected
+from planning.schedule import adjacent_leg_requests, fill_transit
 from planning.quality import correct_item_types, repair_opening
 from planning.orchestrator import run_curated_plan
 from planning.schedule import schedule_day
@@ -141,11 +144,47 @@ def test_orchestrator():
     assert plan["budget_summary"]["known_total"] > 0
 
 
-if __name__ == "__main__":
+def test_requirement_structure_and_preferences():
+    points = {
+        "西湖": poi("风景名胜", 120.14, 30.25),
+        "西湖风景名胜区": poi("风景名胜", 120.141, 30.251),
+        "雷峰塔": poi("风景名胜", 120.15, 30.24),
+        "北山街": poi("风景名胜", 120.16, 30.26),
+    }
+    assert not same_place("西湖", "西湖风景名胜区")
+    assert same_place("西湖-游客中心", "西湖")
+    assert not same_place("西湖-停车场", "雷峰塔-停车场")
+    assert len(order_selected(list(points), points, 3, None)["days"]) == 3
+    insufficient = order_selected(["西湖", "雷峰塔"], points, 3, None)
+    assert len(insufficient["days"]) == 3 and insufficient["thin_days"]
+    assert preserve_core_preferences({"themes": ["美食", "景点"]}, "成都三日游，想吃火锅")["themes"][-1] == "火锅"
+    restaurants = {
+        **points, "普通餐厅": poi("餐饮服务", 120.14, 30.25, 30),
+        "近火锅": poi("餐饮服务", 120.15, 30.25, 60),
+        "远火锅": poi("餐饮服务", 121.0, 31.0, 60),
+    }
+    chosen = hospitality_for_day(["西湖", "雷峰塔"], restaurants, km_between,
+                                 core_food_preferences=["火锅"])
+    assert "火锅" in chosen["lunch"] and "火锅" in chosen["dinner"]
+    groups = [{"day": 1, "items": [
+        {"name": "西湖", "type": "attraction", "start_time": "09:00", "end_time": "10:30"},
+        {"name": "晚间餐厅", "type": "meal", "start_time": "11:40", "end_time": "12:30"},
+        {"name": "雷峰塔", "type": "attraction", "start_time": "12:30", "end_time": "14:00"}]}]
+    local = {**points, **{k: v for k, v in POIS.items() if k in ("晚间餐厅", "午间餐厅")}}
+    repair_opening(groups, local)
+    assert groups[0]["items"][1]["name"] == "午间餐厅"
+    cap_groups = [{"day": 1, "items": [{"name": f"P{i}", "type": "attraction"} for i in range(13)]}]
+    cap_pois = {f"P{i}": poi("风景名胜", 120 + i / 100, 30) for i in range(13)}
+    calls, truncated = adjacent_leg_requests(cap_groups, cap_pois, None, "杭州")
+    assert len(calls) == 10 and len(truncated) == 2
+    fill_transit(cap_groups, [], truncated)
+    assert cap_groups[0]["items"][-1]["path_status"] == "missing"
+    assert cap_groups[0]["items"][-1]["tip"] == "leg_budget_exhausted"
     test_selection()
     test_orchestrator()
     test_orchestrator_with_introductions()
     test_cross_city_matching()
+    test_requirement_structure_and_preferences()
     from planning.introductions import collect_wiki_sources, generate_introductions, match_entry
     city = "| see | 台城 | 1 | 2 | 3 | 4 | 台城位于玄武湖南岸，是南京古城墙保存较完整的一段，可以登城观赏湖光山色。 |\n"
     assert match_entry("南京城墙台城景区", {"台城": "台城位于玄武湖南岸。"})
@@ -169,6 +208,6 @@ if __name__ == "__main__":
            {"name": "景点", "type": "attraction"}, {"name": "午餐", "type": "meal"},
            {"name": "晚餐", "type": "meal"}]}
     schedule_day(day, [])
-    assert day["items"][0]["start_time"] == "07:30" and day["items"][0]["end_time"] == "09:00"
+    assert day["items"][0].get("start_time") is None and day["items"][0].get("end_time") is None
     assert day["items"][2]["start_time"] == "11:30" and day["items"][3]["start_time"] == "17:00"
     print("6 组策展与景点介绍测试通过")

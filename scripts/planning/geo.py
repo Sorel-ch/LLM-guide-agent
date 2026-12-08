@@ -12,7 +12,12 @@ import re
 
 EARTH_R_KM = 6371.0088
 BALANCE_MAX_KM = 10.0     # 分天平衡时允许挪动的最远距离，超过就当离群点不挪
-SAME_PLACE_MAX_KM = 0.4   # 相距小于这个数的台账条目算同一个地点
+SAME_PLACE_MAX_KM = 0.4   # 仅同名设施的近距重复，可合并；不是任意近邻景点的合并距离
+SAME_FACILITY_MAX_KM = 0.8
+FACILITY_SUFFIX_RE = re.compile(
+    r"(?:[-—·(（【\s]+(?:游客中心|游客服务中心|售票处|检票口|入口|出口|"
+    r"东入口|西入口|南入口|北入口|东出口|西出口|南出口|北出口|停车场|牌楼|牌坊|"
+    r"导览图|景区大门|码头|游船码头|[A-ZＡ-Ｚ０-９0-9]+区|景区内部|内部))[)）】]?$")
 # 建议链每天景点条数的上下限（不含餐饮/住宿/交通段），条数按天数分摊：
 # 两天 4~6 站、五天 10~15 站，不为几天题写特例。
 # 上限：放宽到 5 实测会把海曙与东部新城混进同一天（day1 折返比 1.0 → 1.58），这条不能松；
@@ -78,34 +83,64 @@ def _centroid(members: list[str], pois: dict) -> dict:
 
 
 def same_place(a: str, b: str) -> bool:
-    """同地点判定：包含关系，或共享 ≥3 字连续片段。
-    3 字是为了躲开"鲁迅故里 / 书圣故里"这种只共享"故里"的真实不同景点，
-    同时抓住"成都大熊猫繁育研究基地 / 成都大熊猫博物馆 / 熊猫书店(成都大熊猫基地店)"
-    这一窝园内子点。pick_legs 的路段链和分天聚类合的是同一批点，所以判据放在一处。"""
-    if a in b or b in a:
+    """只合并可证明的同一设施/重复条目，不合并独立命名的母子景点。
+
+    名称共享三字或距离相近都不足以证明同地点：西湖与西湖风景名胜区、
+    拙政园与拙政园问雅都可能需要独立安排。显式设施后缀、括号分店编号或
+    同前缀的园区字母/数字分区才是可重复利用的设施证据。
+    """
+    if not a or not b:
+        return False
+    if a == b:
         return True
-    for n in range(min(len(a), len(b)), 2, -1):
-        for i in range(len(a) - n + 1):
-            if a[i:i + n] in b:
-                return True
-    return False
+    clean_a = re.sub(r"[（(][^)）]*(?:分店|门店|店|号店)[^)）]*[)）]", "", a).strip()
+    clean_b = re.sub(r"[（(][^)）]*(?:分店|门店|店|号店)[^)）]*[)）]", "", b).strip()
+    if clean_a == clean_b:
+        return True
+    stem_a = FACILITY_SUFFIX_RE.sub("", clean_a).strip(" -—·()（）")
+    stem_b = FACILITY_SUFFIX_RE.sub("", clean_b).strip(" -—·()（）")
+    if stem_a != clean_a and stem_b != clean_b:
+        return stem_a == stem_b
+    return ((stem_a == clean_b and len(clean_b) >= 2)
+            or (stem_b == clean_a and len(clean_a) >= 2))
 
 
 def merge_same_place(names: list[str], pois: dict) -> list[str]:
-    """同一个地点只留一个代表（先按评分高、再按名字短）。
-    不合并会整批带偏聚类：宁波实测一次 `宁波景点` 就带回"南塘老街"的 A 区/B 区/2 期/牌楼/
-    水上游码头，【建议顺序】的 day1 被排成"蒋氏故居售票处 → 蒋氏故居游客中心 → 景区导览图"。
-    光靠名称包含不够（园点子点常不含母点全称，成都实测），再补一条 400 m 距离判据。"""
+    """保留策展选择，只对同名设施或非常近的完全同名词干去重。
+
+    不能用距离单独合并近邻景点；真实同地点有多个高德别名时，仅接受近距且
+    名字归一后完全一致的情况。西湖与西湖风景名胜区这类独立长短名不合并。
+    """
     def rank(n: str) -> tuple:
         return (-(_num(pois[n].get("rating")) or 0.0), len(n))
 
+    def same_alias(a: str, b: str) -> bool:
+        left = FACILITY_SUFFIX_RE.sub("", a).strip()
+        right = FACILITY_SUFFIX_RE.sub("", b).strip()
+        return bool(left and left == right
+                    and km_between(pois[a], pois[b]) <= SAME_PLACE_MAX_KM)
+
     reps: list[str] = []
     for n in sorted(names, key=rank):
-        if any(same_place(n, r) or km_between(pois[n], pois[r]) <= SAME_PLACE_MAX_KM
-               for r in reps):
+        if any(same_place(n, r) or same_alias(n, r) for r in reps):
             continue
         reps.append(n)
     return reps
+
+
+def merge_with_audit(names: list[str], pois: dict) -> tuple[list[str], list[dict]]:
+    kept = merge_same_place(names, pois)
+    merges = []
+    for name in names:
+        if name in kept:
+            continue
+        representative = next((n for n in kept
+                               if same_place(name, n)
+                               or (FACILITY_SUFFIX_RE.sub("", name).strip()
+                                   == FACILITY_SUFFIX_RE.sub("", n).strip())), None)
+        if representative:
+            merges.append({"from": name, "to": representative, "reason": "same_facility_or_exact_alias"})
+    return kept, merges
 
 
 def _kmeans_seeds(srt: list[str], pois: dict, k: int) -> list[str]:
@@ -134,11 +169,12 @@ def cluster_by_days(names: list[str], pois: dict, k: int) -> list[list[str]]:
     """
     if not names:
         return []
+    k = max(1, k)
     srt = sorted(names, key=lambda n: float(pois[n]["lon"]))
     if k <= 1:
         return [list(names)]
     if len(srt) <= k:
-        return [[n] for n in srt]
+        return [[n] for n in srt] + [[] for _ in range(k - len(srt))]
     centroids = [_centroid([n], pois) for n in _kmeans_seeds(srt, pois, k)]
     groups: list[list[str]] = []
     for _ in range(12):
@@ -155,8 +191,12 @@ def cluster_by_days(names: list[str], pois: dict, k: int) -> list[list[str]]:
             centroids[i] = c
         if not moved:
             break
-    groups = [g for g in groups if g]
+    # 空组不能丢：需求天数与每个少景点日的缺口要能被上层审计。
+    while len(groups) < k:
+        groups.append([])
     for _ in range(2 * len(names)):
+        if not any(groups):
+            break
         lo_n = min(len(g) for g in groups)
         if max(len(g) for g in groups) - lo_n <= 1:
             break
@@ -164,7 +204,7 @@ def cluster_by_days(names: list[str], pois: dict, k: int) -> list[list[str]]:
         # 最空的组先补，donor 从最满的组开始试：只看"最满那一组里最近的点"时，
         # 它一超 BALANCE_MAX_KM 就整批放弃平衡，实测留下 4+3+1（那天只剩一个点）。
         for small in sorted(groups, key=len):
-            c = _centroid(small, pois)
+            c = _centroid(small, pois) if small else _centroid(groups[0], pois)
             for big in sorted(groups, key=len, reverse=True):
                 if len(big) - len(small) < 2:
                     continue
@@ -185,7 +225,7 @@ def cluster_by_days(names: list[str], pois: dict, k: int) -> list[list[str]]:
                 break
         if not moved:
             break
-    return sorted(groups, key=lambda g: _centroid(g, pois)["lon"])
+    return sorted(groups, key=lambda g: (_centroid(g, pois)["lon"] if g else float("inf")))
 
 
 def open_path(names: list[str], pois: dict, start: str | None = None) -> list[str]:

@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any, Callable
 
+from .requirements import food_preference_match
+
 
 CURATOR_PROMPT = """你是景点策展专家，不是行程写手。只从给出的候选 ID 中选择地点。
 输出 JSON：{"selected":[{"candidate_id":"台账原ID","reason":"不超过20字","preferences":["对应偏好"]}],"excluded":[{"candidate_id":"ID","reason":"不超过15字"}]}
@@ -62,26 +64,89 @@ def kind_of(poi: dict[str, Any]) -> str:
     return str(poi.get("type") or "").split(";")[0]
 
 
+def brand_of(name: str) -> str:
+    return re.split(r"[（(]", name, maxsplit=1)[0]
+
+
 def hospitality_for_day(day_names: list[str], pois: dict[str, dict],
-                        distance: Callable[[dict, dict], float]) -> dict[str, str | None]:
-    """按当天真实动线选餐宿，不凭名称把街区当餐厅。"""
+                        distance: Callable[[dict, dict], float], *, next_day: list[str] | None = None,
+                        used_brands: set[str] | None = None,
+                        core_food_preferences: list[str] | None = None,
+                        price_limits: dict[str, float] | None = None) -> dict[str, str | None]:
+    """按增量绕行选择餐宿；明确偏好优先于没有证据的泛餐饮。
+
+    高德 POI 人均只能作参考；选择阶段不把未知价当免费。
+    """
     if not day_names:
         return {"lunch": None, "dinner": None, "hotel": None}
+    preferences = core_food_preferences or []
+    limits = price_limits or {}
+    used_brands = used_brands if used_brands is not None else set()
     end = pois[day_names[-1]]
-    lunch_anchor = pois[day_names[min(1, len(day_names) - 1)]]
+    lunch_before = pois[day_names[0]]
+    lunch_after = pois[day_names[min(1, len(day_names) - 1)]]
 
-    def nearest(anchor: dict, category: str, used: set[str]) -> str | None:
-        candidates = [(distance(anchor, p), n) for n, p in pois.items()
-                      if kind_of(p) == category and n not in used]
-        return min(candidates)[1] if candidates else None
+    def ranked(category: str, slot: str) -> list[tuple[tuple, str]]:
+        candidates = []
+        for name, poi in pois.items():
+            if kind_of(poi) != category or brand_of(name) in used_brands:
+                continue
+            price = poi.get("price") or poi.get("cost")
+            limit = limits.get(slot)
+            over_known_limit = (price is not None and limit is not None and float(price) > limit)
+            if slot == "lunch":
+                detour = (distance(lunch_before, poi) + distance(poi, lunch_after)
+                          - distance(lunch_before, lunch_after))
+            else:
+                detour = distance(end, poi)
+                if slot == "hotel" and next_day:
+                    detour += distance(poi, pois[next_day[0]])
+            preferred = bool(food_preference_match(name, preferences)) if category == "餐饮服务" else False
+            # 无法证明符合明确品类的候选排在可见名称命中的候选后；未知价不作零成本优势。
+            score = (over_known_limit, category == "餐饮服务" and bool(preferences) and not preferred,
+                     price is None, round(detour, 6), name)
+            candidates.append((score, name))
+        return sorted(candidates)
 
-    used: set[str] = set()
-    lunch = nearest(lunch_anchor, "餐饮服务", used)
+    lunch_rows = ranked("餐饮服务", "lunch")
+    lunch = lunch_rows[0][1] if lunch_rows else None
     if lunch:
-        used.add(lunch)
-    dinner = nearest(end, "餐饮服务", used)
-    hotel = nearest(end, "住宿服务", used)
-    return {"lunch": lunch, "dinner": dinner, "hotel": hotel}
+        used_brands.add(brand_of(lunch))
+    dinner_rows = ranked("餐饮服务", "dinner")
+    dinner = dinner_rows[0][1] if dinner_rows else None
+    if dinner:
+        used_brands.add(brand_of(dinner))
+    hotel_rows = ranked("住宿服务", "hotel")
+    return {"lunch": lunch, "dinner": dinner, "hotel": hotel_rows[0][1] if hotel_rows else None}
+
+
+def repair_day_hospitality(groups: list[dict[str, Any]], pois: dict[str, dict],
+                           core_food_preferences: list[str] | None = None) -> list[str]:
+    """营业替换后移除同一餐次的重复地点，保持最终相邻对最小且真实。"""
+    repairs = []
+    for day in groups:
+        seen = set()
+        items = []
+        for item in day["items"]:
+            if item.get("type") == "meal" and item["name"] in seen:
+                repairs.append(f"day{day['day']} 删除重复餐次：{item['name']}")
+                continue
+            items.append(item)
+            if item.get("type") == "meal":
+                seen.add(item["name"])
+        day["items"] = items
+    return repairs
+
+
+def preference_coverage(groups: list[dict[str, Any]], preferences: list[str]) -> dict[str, Any]:
+    coverage = {}
+    for preference in preferences:
+        hits = [{"day": day["day"], "name": item["name"]}
+                for day in groups for item in day["items"] if item.get("type") == "meal"
+                and food_preference_match(item["name"], [preference])]
+        coverage[preference] = {"status": "satisfied" if hits else "unsatisfied", "matches": hits,
+                                "reason": "" if hits else "最终餐饮中没有可证明匹配该品类的真实候选"}
+    return coverage
 
 
 def deterministic_day_items(day: dict[str, Any], names: list[str], pois: dict[str, dict],
@@ -100,14 +165,15 @@ def deterministic_day_items(day: dict[str, Any], names: list[str], pois: dict[st
         end = start + duration
         items.append({"name": name, "type": kind, "start_time": f"{start // 60:02d}:{start % 60:02d}",
                       "end_time": f"{end // 60:02d}:{end % 60:02d}", "transport": "",
-                      "cost": poi.get("price") if kind in ("meal", "hotel") else None,
+                      "cost": (poi.get("price") or poi.get("cost")) if kind in ("meal", "hotel") else None,
                       "tip": tip, "source": "amap"})
         clock = end
 
     if first and intercity:
-        items.insert(0, {"name": f"{origin or '出发地'}→{city or '目的地'}", "type": "transit", "start_time": "07:30",
-                         "end_time": "09:00", "transport": "城际交通，班次与票价待核实",
-                         "cost": None, "tip": "", "source": "none"})
+        items.insert(0, {"name": f"{origin or '出发地'}→{city or '目的地'}", "type": "transit",
+                         "start_time": None, "end_time": None,
+                         "transport": "城际交通，班次、时刻与票价待核实",
+                         "cost": None, "tip": "", "source": "none", "path_status": "cross_city"})
     for idx, name in enumerate(names):
         add("attraction", name, 90)
         if idx == 0 and hospitality.get("lunch"):
@@ -116,4 +182,9 @@ def deterministic_day_items(day: dict[str, Any], names: list[str], pois: dict[st
         add("meal", hospitality["dinner"], 60)
     if not last and hospitality.get("hotel"):
         add("hotel", hospitality["hotel"], 0)
+    if last and intercity:
+        items.append({"name": f"{city or '目的地'}→{origin or '出发地'}", "type": "transit",
+                      "start_time": None, "end_time": None,
+                      "transport": "城际返程，班次、时刻与票价待核实",
+                      "cost": None, "tip": "", "source": "none", "path_status": "cross_city"})
     return items

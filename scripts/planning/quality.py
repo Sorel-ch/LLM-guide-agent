@@ -6,7 +6,9 @@ import re
 from typing import Any
 
 from .audit import minutes, visit_fits_open
-from .experts import kind_of
+from .experts import brand_of, kind_of
+from .geo import km_between
+from .requirements import food_preference_match
 
 
 KIND_BY_CATEGORY = {"餐饮服务": "meal", "住宿服务": "hotel", "交通设施服务": "transit"}
@@ -43,27 +45,37 @@ def opening_conflicts(groups: list[dict[str, Any]], pois: dict[str, dict]) -> li
 
 
 def repair_opening(groups: list[dict[str, Any]], pois: dict[str, dict],
-                   used_names: set[str] | None = None) -> list[str]:
-    """先换同类、同日可用的真实候选；换不了就留 warning，不偷偷改营业时间。"""
+                   used_names: set[str] | None = None,
+                   core_food_preferences: list[str] | None = None) -> list[str]:
+    """在最终停留点确定前，按偏好和当日增量绕行替换营业冲突。"""
     repairs = []
     used = used_names if used_names is not None else {i["name"] for d in groups for i in d["items"]}
     for conflict in opening_conflicts(groups, pois):
         item = conflict["item"]
+        day = next(d for d in groups if d["day"] == conflict["day"])
         category = kind_of(pois.get(item["name"], {}))
+        index = day["items"].index(item)
+        previous = next((pois[i["name"]] for i in reversed(day["items"][:index]) if i["name"] in pois), None)
+        following = next((pois[i["name"]] for i in day["items"][index + 1:] if i["name"] in pois), None)
         candidates = []
         for name, poi in pois.items():
             if name in used or kind_of(poi) != category:
                 continue
             probe = {**item, "open_time": poi.get("opentime")}
-            if visit_fits_open(probe) is not False:
-                candidates.append(name)
+            if visit_fits_open(probe) is False:
+                continue
+            detour = (km_between(previous, poi) if previous else 0) + (km_between(poi, following) if following else 0)
+            preference_miss = bool(category == "餐饮服务" and core_food_preferences
+                                   and not food_preference_match(name, core_food_preferences))
+            candidates.append(((preference_miss, round(detour, 6), name), name))
         if candidates:
-            replacement = sorted(candidates)[0]
+            replacement = min(candidates)[1]
             repairs.append(f"day{conflict['day']} {item['name']} → {replacement}（营业时间冲突）")
             used.discard(item["name"])
             used.add(replacement)
             poi = pois[replacement]
-            item.update(name=replacement, cost=poi.get("price"), source="amap")
+            item.update(name=replacement, cost=poi.get("price") or poi.get("cost"), source="amap",
+                        intro_source=None, price_source=None, price_evidence=None)
     return repairs
 
 

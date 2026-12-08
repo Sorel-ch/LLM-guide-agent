@@ -15,6 +15,7 @@ from .context import build_context
 from .external import gather_external, plan_wave1
 from .llm import NEEDS_DEFAULTS, clarify, extract_needs, resolve_start_date
 from .runtime import REPO_ROOT
+from .requirements import preserve_core_preferences
 from .wikilib import wiki_bundle
 
 
@@ -83,6 +84,8 @@ def run_plan(question: str, *, date: str | None = None, needs: dict | None = Non
         mark(f"A 需求抽取   LLM {llm1['seconds']:.1f}s  in={llm1['in_tokens']} "
              f"out={llm1['out_tokens']} reasoning={llm1['reasoning_chars']}字")
     start_date = resolve_start_date(date, needs)
+    needs = preserve_core_preferences(needs, "\n".join([question, *(turns or [])]))
+    needs["start_date"] = start_date
     say(f"   需求：{json.dumps(needs, ensure_ascii=False)}")
 
     wiki_text, pages = wiki_bundle(needs)
