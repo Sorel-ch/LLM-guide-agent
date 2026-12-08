@@ -278,7 +278,7 @@ def day_sights(rows: list[dict]) -> int:
     return len(kept)
 
 
-def weather_rows(ext: dict) -> tuple[list[dict], str]:
+def weather_rows(ext: dict, start: str | None = None, end: str | None = None) -> tuple[list[dict], str]:
     for _tool, _args, payload in ext["results"]:
         if not payload.get("ok"):
             continue
@@ -291,7 +291,15 @@ def weather_rows(ext: dict) -> tuple[list[dict], str]:
                               else f"{c.get('daypower')}-{c.get('nightpower')}") + "级"}
                     for c in fc.get("casts") or []]
             if rows:
-                return rows, f"高德天气预报，发布 {fc.get('reporttime')}，只对当场有效"
+                report_time = fc.get("reporttime")
+                covered = [r for r in rows if (not start or r["date"] >= start) and (not end or r["date"] <= end)]
+                dates = [r["date"] for r in rows]
+                ext["weather_reference"] = {"dates": dates, "reporttime": report_time}
+                if start and end and not covered:
+                    return [], f"预报范围为 {dates[0]} 至 {dates[-1]}，未覆盖行程 {start} 至 {end}"
+                if start and end and len(covered) < len(rows):
+                    return covered, f"高德天气发布 {report_time}；只覆盖行程中的 {len(covered)} 天，其余日期未覆盖"
+                return covered, f"高德天气预报，发布 {report_time}；按预报日期对应行程"
     return [], "未取得天气预报"
 
 
@@ -327,7 +335,7 @@ def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: lis
                             "failures": call_failures(ext)}}
     legs = leg_index(ext)
     claimed: set[tuple[str, str]] = set()   # 一条实测折线只能分给一段交通
-    forecast, weather_note = weather_rows(ext)
+    forecast, weather_note = weather_rows(ext, date_used, out_days[-1]["date"] if out_days else date_used)
     extra_llm = 0
     expected = int(needs.get("days") or 0)
     flat = [s for g in groups for s in g["items"]]
@@ -395,7 +403,8 @@ def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: lis
             if row["type"] == "transit":
                 # 前端要分得开"这条没测到"和"城际段本来就不实测折线"，
                 # 否则用户看到的都是"路线待实测"，以为又是连线丢了。
-                row["path_status"] = ("measured" if leg else
+                row["path_status"] = (seg.get("path_status") or
+                                      "measured" if leg else
                                       "cross_city" if origin_token and origin_token in row["name"]
                                       else "missing")
             normalize_people_tip(row)
@@ -423,6 +432,7 @@ def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: lis
         "sources": {"wiki_pages": pages, "external_calls": ext["external_count"],
                     "llm_calls": llm_calls + extra_llm, "seconds": round(seconds, 1),
                     "failures": call_failures(ext),
+                    "weather_reference": ext.get("weather_reference") or {},
                     # 裁掉的景点要留在产物里：前端与复盘都要能看出"模型写了 5 个、按每天 3 个的上限删了 2 个"，
                     # 而不是以为方案本来就只有 3 个。
                     "sight_trim": [{"day": d, "name": n} for d, n in trimmed]},

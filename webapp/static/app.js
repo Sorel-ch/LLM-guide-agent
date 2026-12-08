@@ -308,7 +308,10 @@ function detailRows(it) {
   if (it.open_time) rows.push(["开放时间", esc(it.open_time)]);
   rows.push(["参考费用", it.cost == null ? '<span style="color:var(--warn)">待核实</span>'
     : `${Number(it.cost).toFixed(0)} 元`]);
-  if (it.rating) rows.push(["高德评分", esc(it.rating)]);
+  if (it.price_evidence) rows.push(["核价证据", `${esc(it.price_evidence.match_status || "待核实")}${it.price_evidence.query
+    ? ` · ${esc(it.price_evidence.query)}` : ""}${it.price_evidence.snippet
+    ? `<br>${esc(it.price_evidence.snippet)}` : ""}`]);
+  if (it.requires_budget_check) rows.push(["预算状态", "该费用仍需核实并另行预留"]);
   const src = it.intro_source || it.price_source || it.source || "none";
   rows.push(["来源", `<b>${esc(src)}</b>${it.intro_source
     ? " ｜ 景点介绍据 wiki 原文生成" : ""}${it.location
@@ -404,9 +407,9 @@ function renderBudget(p) {
 
 function renderQuality(p) {
   const box = $("#quality"), issues = (p.quality || {}).issues || [];
-  box.hidden = !issues.length;
-  if (issues.length) box.innerHTML = `<h2>行程校验</h2><ul>${issues.map(i =>
-    `<li><b>${i.severity === "error" ? "需处理" : "提示"}</b> ${esc(i.message)}</li>`).join("")}</ul>`;
+  box.hidden = false;
+  box.innerHTML = `<h2>行程校验 <small>${p.degraded ? "降级草案，不宜原样执行" : "未发现硬约束错误"}</small></h2><ul>${issues.map(i =>
+    `<li><b>${i.severity === "error" ? "需处理" : "提示"}</b> ${esc(i.message)}</li>`).join("") || "<li>结构可解析；未知费用仍需预留。</li>"}</ul>`;
 }
 
 function setEditMode(enabled) {
@@ -547,7 +550,7 @@ function renderPlan(p) {
   const deg = $("#degraded");
   deg.hidden = !p.degraded;
   if (p.degraded) {
-    $("#degraded-reason").textContent = p.reason || "模型没给出可解析的 JSON";
+    $("#degraded-reason").textContent = p.reason || "存在需处理的硬约束错误；这是降级草案，不宜原样执行";
     $("#degraded-text").textContent = p.markdown || "";
   }
 
@@ -562,7 +565,7 @@ function renderPlan(p) {
       ? fails.map((f) => `<li>${esc(f.tool)} · ${esc(f.error_code)} · ${esc(f.error_msg)}<br><code>${esc(f.args)}</code></li>`).join("")
       : "<li>无</li>"}</ul>
     <h3>时效</h3>
-    <p class="meta">${esc(p.weather_note || "")}。标「待核实」的条目是本次现查或没取到数据，只对 ${esc(p.start_date)} 前后有效。</p>`;
+    <p class="meta">${esc(p.weather_note || "")}。本次现查只反映查询时获得的信息；价格、班次与营业时间请按条目证据再次核实。</p>`;
 
   const hasGeo = (p.days || []).some((d) => d.timeline.some((i) => i.location
     || (i.path && i.path.length)));
