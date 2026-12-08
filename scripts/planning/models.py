@@ -114,6 +114,8 @@ class BudgetSummary(OutputModel):
     unknown_item_ids: list[str] = Field(default_factory=list)
     target: int = Field(default=0, ge=0)
     over_budget: bool = False
+    requires_budget_check: bool = False
+    planning_budget: dict[str, Any] = Field(default_factory=dict)
 
 
 class ValidationIssue(OutputModel):
@@ -142,6 +144,8 @@ class TimelineItem(OutputModel):
     tip: str | None = None
     intro_source: str | None = None
     price_source: str | None = None
+    price_evidence: dict[str, Any] | None = None
+    requires_budget_check: bool = False
     photo: str | None = None
     path: list[list[float]] | None = None
     path_status: PathStatus | None = None

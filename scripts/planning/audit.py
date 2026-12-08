@@ -69,6 +69,23 @@ def audit_plan(raw: dict[str, Any]) -> dict[str, Any]:
         if not actual:
             issues.append(issue("no_itinerary", "没有可交付的真实行程", severity="error"))
 
+    if plan.budget_summary and plan.budget_summary.over_budget:
+        issues.append(issue("over_budget", f"已知全程费用 {plan.budget_summary.known_total} 元超过预算 {plan.budget_yuan} 元",
+                            severity="error"))
+    if plan.budget_summary:
+        lodging = plan.budget_summary.categories.get("lodging")
+        intercity = plan.budget_summary.categories.get("intercity_transport")
+        if lodging and lodging.unknown_item_ids:
+            issues.append(issue("unknown_lodging_price", "住宿未取得可靠房价，预算需另行预留"))
+        if intercity and intercity.unknown_item_ids:
+            issues.append(issue("unknown_intercity_price", "城际交通未取得可靠票价，预算需另行预留"))
+    if plan.requirements and plan.requirements.get("intercity"):
+        origin = str(plan.requirements.get("origin_city") or plan.requirements.get("origin") or "")
+        expected_legs = {f"{origin}→{plan.destination}", f"{plan.destination}→{origin}"}
+        actual_legs = {item.name for day in plan.days for item in day.timeline
+                       if item.type == "transit" and item.path_status == "cross_city"}
+        for missing in expected_legs - actual_legs:
+            issues.append(issue("intercity_missing", f"缺少跨城行程：{missing}", severity="error"))
     for day in plan.days:
         previous_end: int | None = None
         previous_stop = None

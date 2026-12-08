@@ -9,8 +9,8 @@ import json
 import time
 from typing import Any
 
-from .assemble import build_plan_json, extract_json
-from .evidence import extract_price
+from .assemble import build_plan_json, extract_json, planning_budget_limits
+from .evidence import extract_intercity_evidence, extract_price_evidence
 from .experts import (CURATOR_PROMPT, curator_view, deterministic_day_items,
                       hospitality_for_day, parse_curation, preference_coverage, repair_day_hospitality)
 from .external import POI_SHOW_FIELDS, collect_pois
@@ -64,12 +64,16 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
         collect_pois(results, ext["pois"], needs["destination_city"])
         mark(f"E 动线餐宿    周边补查 {len(results)} 次")
     used_hospitality: set[str] = set()
+    planning_budget = planning_budget_limits(needs, ext["pois"], selected, int(needs.get("days") or 1))
     for index, day in enumerate(suggestion["days"]):
         names = day["names"]
         hospitality = hospitality_for_day(
             names, ext["pois"], km_between,
             next_day=suggestion["days"][index + 1]["names"] if index + 1 < len(suggestion["days"]) else None,
-            used_brands=used_hospitality, core_food_preferences=needs.get("core_food_preferences") or [])
+            used_brands=used_hospitality, core_food_preferences=needs.get("core_food_preferences") or [],
+            price_limits={"lunch": planning_budget["meal_per_person_limit"],
+                          "dinner": planning_budget["meal_per_person_limit"],
+                          "hotel": planning_budget["hotel_per_night_limit"]})
         groups.append({"day": day["day"], "theme": "、".join(needs.get("themes") or []) or "城市游览",
                        "items": deterministic_day_items(day, names, ext["pois"], hospitality,
                                                        bool(needs.get("intercity")), index == 0,
@@ -84,7 +88,8 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
         warnings.append(f"day{x['day']} 仅 {x['available']} 个真实景点，未达到每日 {x['minimum']} 个的目标")
     # 已选点才有核价必要：景点票价与酒店房价不能用 POI 人均消费推断。
     pricing = []
-    for name in selected:
+    for name in list(dict.fromkeys(item["name"] for day in groups for item in day["items"]
+                                   if item["type"] == "attraction")):
         pricing.append(("metaso_web_search", {"q": f"{needs['destination_city']} {name} 门票 官方 价格", "size": 3}))
     for day in groups:
         for item in day["items"]:
@@ -99,11 +104,25 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
     for day in groups:
         for item in day["items"]:
             if item["type"] in ("attraction", "hotel") and item.get("cost") is None:
-                fact = extract_price(item["name"], item["type"], ext["results"])
-                if fact:
+                fact = extract_price_evidence(item["name"], item["type"], ext["results"])
+                item["price_evidence"] = fact
+                item["requires_budget_check"] = True
+                if fact.get("value") is not None and fact.get("match_status") == "matched":
                     item["cost"] = fact["value"]
                     item["source"] = "metaso"
                     item["price_source"] = "metaso"
+                    item["requires_budget_check"] = False
+            if item["type"] == "transit" and item.get("path_status") == "cross_city":
+                origin = needs.get("origin_city") or needs.get("origin") or ""
+                city = needs["destination_city"]
+                left, right = item["name"].split("→", 1)
+                fact = extract_intercity_evidence(left, right, ext["results"])
+                item["price_evidence"] = fact
+                item["requires_budget_check"] = True
+                if fact.get("value") is not None and fact.get("match_status") == "matched":
+                    item["cost"] = fact["value"]
+                    item["price_source"] = "metaso"
+                    item["requires_budget_check"] = False
     topup, truncated_legs = adjacent_leg_requests(groups, ext["pois"], ext.get("adcode"), needs["destination_city"])
     if topup:
         results = run_calls(topup, quiet)
@@ -123,6 +142,7 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
                                       "seconds": llm_result["seconds"]}]
     plan["requirement_coverage"] = coverage
     plan["sources"]["routing"] = {k: v for k, v in suggestion.items() if k != "days"}
+    plan["sources"]["planning_budget"] = planning_budget
     plan["sources"]["leg_topup"] = {"requested": len(topup), "truncated": truncated_legs}
     for day in plan.get("days", []):
         for item in day["timeline"]:

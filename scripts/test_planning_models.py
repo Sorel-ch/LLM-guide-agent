@@ -135,6 +135,41 @@ def test_extract_price():
         "snippet": "成人票门40元，网络价37元。2020年5月1日起，南京总统府景区门票价格将由40元/人次降为35元/人次。"}]}}
     r_cut = extract_price("总统府", "attraction", [("metaso_web_search", {"q": "总统府 门票"}, cut)])
     assert r_cut and r_cut["value"] == 35, f"应取降价后的 35 元，实际 {r_cut}"
+    # 反向 OD、区间价与第三方套餐不能成为可靠城际单价。
+    from planning.evidence import extract_intercity_evidence
+    reverse = {"ok": True, "data": {"webpages": [{"title": "成都到重庆", "snippet": "成都到重庆高铁二等座154元"}]}}
+    assert extract_intercity_evidence("重庆", "成都", [("metaso_web_search", {"q": "重庆到成都 高铁"}, reverse)])["value"] is None
+    ranged = {"ok": True, "data": {"webpages": [{"title": "重庆到成都", "snippet": "重庆到成都高铁二等座51-829元"}]}}
+    assert extract_intercity_evidence("重庆", "成都", [("metaso_web_search", {"q": "重庆到成都 高铁"}, ranged)])["value"] is None
+    direct = {"ok": True, "data": {"webpages": [{"title": "重庆到成都", "snippet": "重庆到成都高铁二等座154元"}]}}
+    assert extract_intercity_evidence("重庆", "成都", [("metaso_web_search", {"q": "重庆到成都 高铁"}, direct)])["value"] == 154
+
+
+def test_price_evidence_and_budget_choice():
+    from planning.evidence import extract_price_evidence
+    from planning.assemble import planning_budget_limits
+    from planning.experts import hospitality_for_day
+    from planning.geo import km_between
+    results = [("metaso_web_search", {"q": "山塘街 门票"}, {"ok": True, "data": {"webpages": [
+        {"title": "山塘街游船", "snippet": "山塘街游船门票45元", "url": "https://example.invalid/x"}]}})]
+    fact = extract_price_evidence("山塘街", "attraction", results)
+    assert fact["match_status"] == "ambiguous" and fact["url"]
+    needs = {"days": 3, "party_size": 2, "budget_yuan": 2000}
+    limits = planning_budget_limits(needs, {}, [], 3)
+    pois = {
+        "景点A": {"type": "风景名胜", "lon": 120, "lat": 30},
+        "景点B": {"type": "风景名胜", "lon": 120.01, "lat": 30.01},
+        "如院餐厅": {"type": "餐饮服务", "lon": 120.001, "lat": 30.001, "price": 1100},
+        "平价餐厅": {"type": "餐饮服务", "lon": 120.002, "lat": 30.002, "price": 60},
+        "另一平价餐厅": {"type": "餐饮服务", "lon": 120.003, "lat": 30.003, "price": 70},
+    }
+    limits = {"lunch": 100, "dinner": 100, "hotel": 300}
+    chosen = hospitality_for_day(["景点A", "景点B"], pois, km_between, price_limits=limits)
+    assert chosen["lunch"] != "如院餐厅" and chosen["dinner"] != "如院餐厅"
+
+
+    from planning.evidence import entity_matches
+    return entity_matches(name, text)
 
 
 def entity_matches_public(name, text):
@@ -142,10 +177,10 @@ def entity_matches_public(name, text):
     return entity_matches(name, text)
 
 
-if __name__ == "__main__":
     test_models()
     test_opening()
     test_audit()
     test_party_size()
     test_extract_price()
+    test_price_evidence_and_budget_choice()
     print("5 组契约与审计测试通过")
