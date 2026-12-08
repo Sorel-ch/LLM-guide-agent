@@ -90,11 +90,11 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
     pricing = []
     for name in list(dict.fromkeys(item["name"] for day in groups for item in day["items"]
                                    if item["type"] == "attraction")):
-        pricing.append(("metaso_web_search", {"q": f"{needs['destination_city']} {name} 门票 官方 价格", "size": 3}))
+        pricing.append(("qianfan_web_search", {"q": f"{needs['destination_city']} {name} 门票 官方 价格", "size": 3}))
     for day in groups:
         for item in day["items"]:
             if item["type"] == "hotel":
-                pricing.append(("metaso_web_search", {"q": f"{item['name']} {needs['destination_city']} 每晚 房价", "size": 3}))
+                pricing.append(("qianfan_web_search", {"q": f"{item['name']} {needs['destination_city']} 每晚 房价", "size": 3}))
     remaining = max(0, max_external - ext["external_count"]) if max_external else len(pricing)
     if pricing and remaining:
         results = run_calls(pricing[:remaining], quiet)
@@ -109,8 +109,8 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
                 item["requires_budget_check"] = True
                 if fact.get("value") is not None and fact.get("match_status") == "matched":
                     item["cost"] = fact["value"]
-                    item["source"] = "metaso"
-                    item["price_source"] = "metaso"
+                    item["source"] = "web_search"
+                    item["price_source"] = "qianfan"
                     item["requires_budget_check"] = False
             if item["type"] == "transit" and item.get("path_status") == "cross_city":
                 origin = needs.get("origin_city") or needs.get("origin") or ""
@@ -121,7 +121,7 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
                 item["requires_budget_check"] = True
                 if fact.get("value") is not None and fact.get("match_status") == "matched":
                     item["cost"] = fact["value"]
-                    item["price_source"] = "metaso"
+                    item["price_source"] = "qianfan"
                     item["requires_budget_check"] = False
     topup, truncated_legs = adjacent_leg_requests(groups, ext["pois"], ext.get("adcode"), needs["destination_city"])
     if topup:
@@ -149,7 +149,7 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
             if item["type"] == "attraction":
                 item["tip"] = ""
                 item["intro_source"] = None
-                item["price_source"] = "metaso" if item.get("source") == "metaso" else None
+                item["price_source"] = "qianfan" if item.get("source") == "web_search" else None
     final_names = list(dict.fromkeys(item["name"] for day in groups for item in day["items"]
                                      if item["type"] == "attraction"))
     intro_sources = collect_wiki_sources(final_names, pages)

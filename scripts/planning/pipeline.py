@@ -30,7 +30,7 @@ def run_plan(question: str, *, date: str | None = None, needs: dict | None = Non
     needs 传入即跳过阶段 A（省 1 次 LLM，用于分段计时与调试）。
     skip_llm=True 只跑到阶段 B，把注入 prompt 的上下文带回来，一次模型都不调。
     dry_run=True 到"取数清单"为止：跑阶段 A（1 次 LLM 抽需求）与本地 wiki，
-    然后原样返回将要发出的高德/秘塔请求列表，**一条外部请求都不发**（web 的离线预演）。
+    然后原样返回将要发出的高德/网页搜索请求列表，**一条外部请求都不发**（web 的离线预演）。
     curated 是默认且完整的规划路径：不需要 json_mode，直接返回 plan（final_plan dict）。
     json_mode 只影响 legacy 对照路径的阶段 C 用哪套 prompt。
     on_stage(一行进度文本) 给 web 的轮询用，每个阶段结束时回调一次。
@@ -95,7 +95,7 @@ def run_plan(question: str, *, date: str | None = None, needs: dict | None = Non
         # 到清单为止：天气与路段要等 POI 坐标回来才能拼，这里按口径写清"之后还会发什么"。
         calls = plan_wave1(needs, wiki_text, max_external)
         poi_n = sum(1 for t, _ in calls if t == "get_amap_poi_search")
-        mark(f"B2 离线预演   将发 {len(calls)} 次外部调用（POI {poi_n} + 秘塔 {len(calls) - poi_n}），"
+        mark(f"B2 离线预演   将发 {len(calls)} 次外部调用（POI {poi_n} + 网页搜索 {len(calls) - poi_n}），"
              f"之后按坐标再发 1 次天气 + 多日题 1 次住宿周边搜 + 路段若干；本次一条都没发")
         return {"needs": needs, "start_date": start_date, "wiki_pages": pages,
                 "wiki_text": wiki_text, "ext": None, "context": "", "draft": "",

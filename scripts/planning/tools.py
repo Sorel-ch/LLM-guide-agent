@@ -30,7 +30,7 @@ def run_calls(calls: list[tuple[str, dict]], quiet: bool) -> list:
 
 
 def run_one(tool_name: str, args: dict, quiet: bool):
-    # 秘塔 UPSTREAM_NO_RESULT 不再原参数重发，失败即返回。
+    # 网页搜索 UPSTREAM_NO_RESULT 不再原参数重发，失败即返回。
     # 例外是高德的 CUQPS（个人 key 的并发上限）——那不是数据没有，是请求被挤掉了。
     # 并发压到 2 之后实测仍会撞（2026-10-18 一跑撞两次，都是重发一次仍挂那一档），
     # 所以退避着重试到第 3 次：0.6s、1.2s。
@@ -57,7 +57,7 @@ def _run_once(tool_name: str, args: dict):
     fn = getattr(travel_mcp, tool_name)
     try:
         res = fn(**args)
-        # metaso_* 是 async：线程池工作线程里没有运行中的 loop，直接 asyncio.run
+        # qianfan_web_search 是 async：线程池工作线程里没有运行中的 loop，直接 asyncio.run
         if inspect.isawaitable(res):
             res = asyncio.run(res)
         payload = unwrap(res)

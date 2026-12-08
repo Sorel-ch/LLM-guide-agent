@@ -6,8 +6,7 @@ import re
 import time
 from typing import Any
 import httpx
-from mcp import ClientSession, types
-from mcp.client.streamable_http import streamable_http_client
+from mcp import types
 from mcp.server.fastmcp import FastMCP
 from pathlib import Path
 
@@ -35,10 +34,18 @@ DEFAULT_TIMEOUT = float(os.getenv("AMAP_HTTP_TIMEOUT", "10"))
 # cost 必带：v5 只有请求了 cost 才返回 paths[].time 与 transits[].cost.duration
 DEFAULT_SHOW_FIELDS = "cost,polyline,navi,tmc"
 LOG_LEVEL = os.getenv("MCP_LOG_LEVEL", "ERROR")
-METASO_MCP_URL = os.getenv("METASO_MCP_URL", "https://metaso.cn/api/mcp")
-METASO_API_KEY = os.getenv("METASO_API_KEY")
-METASO_TIMEOUT = float(os.getenv("METASO_HTTP_TIMEOUT", "30"))
-METASO_SSE_READ_TIMEOUT = float(os.getenv("METASO_SSE_READ_TIMEOUT", "300"))
+# 百度千帆 AI 搜索（web_search）：秘塔额度用完后替换为它。
+# 接口按"中文/全角字符算 2 个单位、ASCII 算 1"限长 72，超长直接拒绝而不是截断；
+# 单次最多 50 条（top_k）。响应 references[] 的 title/url/snippet/content/date/website
+# 在工具层归一成 data.webpages，下游只认这一种形状。
+QIANFAN_SEARCH_URL = os.getenv("QIANFAN_SEARCH_URL", "https://qianfan.baidubce.com/v2/ai_search/web_search")
+QIANFAN_API_KEY = os.getenv("QIANFAN_API_KEY") or os.getenv("BAIDU_API_KEY")
+QIANFAN_TIMEOUT = float(os.getenv("QIANFAN_HTTP_TIMEOUT", "30"))
+QIANFAN_CONTENT_CHARS = int(os.getenv("QIANFAN_CONTENT_CHARS", "1200"))
+QIANFAN_QUERY_UNITS = 72
+QIANFAN_TOP_K_MAX = 50
+QIANFAN_SUCCESS_CODES = (None, 0, "0", 200, "200")
+QIANFAN_RECENCY = ("week", "month", "semiyear", "year")
 
 mcp = FastMCP(APP_NAME, log_level=LOG_LEVEL)
 
@@ -79,30 +86,26 @@ def get_api_key(api_key: str | None) -> str | None:
 	return api_key or os.getenv("AMAP_API_KEY")
 
 
-def metaso_ok(tool_name: str, data: Any, query: dict[str, Any] | None = None) -> dict[str, Any]:
+def websearch_ok(data: Any, query: dict[str, Any] | None = None) -> dict[str, Any]:
     return {
         "ok": True,
         "error_code": None,
         "error_msg": None,
         "query": query or {},
         "data": data,
-        "meta": {
-            "source": "Metaso MCP",
-            "tool": tool_name,
-        },
+        "meta": {"source": "Baidu Qianfan AI Search"},
     }
 
 
-def metaso_fail(code: str, msg: str, raw: Any = None, query: dict[str, Any] | None = None) -> dict[str, Any]:
+def websearch_fail(code: str, msg: str, raw: Any = None,
+                   query: dict[str, Any] | None = None) -> dict[str, Any]:
     payload = {
         "ok": False,
         "error_code": code,
-        "error_msg": msg,
+        "error_msg": mask_secrets(msg),
         "data": None,
         "query": query or {},
-        "meta": {
-            "source": "Metaso MCP",
-        },
+        "meta": {"source": "Baidu Qianfan AI Search"},
     }
     if raw is not None:
         payload["raw"] = raw
@@ -207,124 +210,129 @@ def travel_tool(fn):
     return mcp.tool()(wrapper)
 
 
-def describe_upstream_error(exc: BaseException) -> str:
-    """anyio TaskGroup 会把真实异常包成 ExceptionGroup，只剩一句
-    'unhandled errors in a TaskGroup (1 sub-exception)'，把上游到底怎么拒的都吃掉。
-    这里递归展开叶子异常，秘塔给 '未找到相关数据' 还是 '配额不足' 完全不是一个处置。"""
-    seen, depth = [], 0
-    cur: BaseException | None = exc
-    while cur is not None and depth < 8:
-        subs = getattr(cur, "exceptions", None)
-        if subs:
-            cur = subs[0]
-            depth += 1
+def query_units(text: str) -> int:
+    """千帆按"全角/非 ASCII 字符算 2 个单位、ASCII 算 1"限长 72，超了整条拒绝。
+    中文题面（"上海 豫园 门票 官方 价格"）很容易顶到，按单位截断而不是按字数。"""
+    return sum(1 if ord(ch) <= 0x7F else 2 for ch in text)
+
+
+def fit_query(text: str, limit: int = QIANFAN_QUERY_UNITS) -> str:
+    text = " ".join(str(text or "").split())
+    if query_units(text) <= limit:
+        return text
+    kept, used = [], 0
+    for ch in text:
+        w = 1 if ord(ch) <= 0x7F else 2
+        if used + w > limit:
+            break
+        kept.append(ch)
+        used += w
+    return "".join(kept).strip()
+
+
+def _clip(text: Any, limit: int) -> str:
+    s = " ".join(str(text or "").split())
+    return s if len(s) <= limit else s[:limit] + "…"
+
+
+def normalize_references(rows: Any, content_chars: int = QIANFAN_CONTENT_CHARS) -> list[dict[str, Any]]:
+    """references[] → 下游统一的 webpages[]。
+
+    content 是整页正文，一条几千字；进模型上下文等于拿几万字符换三行摘要，
+    所以截到 content_chars 并保留原长，需要全文时调用方能看出被截过。
+    """
+    out = []
+    for row in rows or []:
+        if not isinstance(row, dict):
             continue
-        seen.append(f"{type(cur).__name__}: {cur}")
-        cur = cur.__cause__ if cur.__cause__ is not cur else None
-        depth += 1
-    return " <- ".join(seen) or f"{type(exc).__name__}: {exc}"
-
-
-async def call_metaso_tool(tool_name: str, arguments: dict[str, Any], query: dict[str, Any]) -> dict[str, Any]:
-    if not METASO_API_KEY:
-        return metaso_fail(
-            "MISSING_METASO_API_KEY",
-            "缺少秘塔 API Key，请设置 METASO_API_KEY。",
-            query=query,
-        )
-
-    headers = {"Authorization": f"Bearer {METASO_API_KEY}"}
-    timeout = httpx.Timeout(METASO_TIMEOUT, read=METASO_SSE_READ_TIMEOUT)
-
-    try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=timeout, headers=headers) as client:
-            async with streamable_http_client(METASO_MCP_URL, http_client=client) as (read_stream, write_stream, _):
-                async with ClientSession(read_stream, write_stream) as session:
-                    await session.initialize()
-                    result = await session.call_tool(tool_name, arguments)
-    except httpx.HTTPError as exc:
-            return metaso_fail(
-                "UPSTREAM_HTTP_ERROR",
-                f"连接秘塔 MCP 失败: {exc}",
-                query=query,
-            )
-    except Exception as exc:
-            detail = describe_upstream_error(exc)
-            # 秘塔把"这条查询没结果"也当成 JSON-RPC error 抛出来，被 TaskGroup 包成本来那句
-            # 无信息量的话；分开编码，调用方才知道是该换关键词重试还是真挂了。
-            code = "UPSTREAM_NO_RESULT" if "未找到相关数据" in detail else "UPSTREAM_RUNTIME_ERROR"
-            return metaso_fail(
-                code,
-                f"调用秘塔 MCP 工具失败: {detail}",
-                query=query,
-            )
-
-    if result.isError:
-        return metaso_fail(
-            "UPSTREAM_BUSINESS_ERROR",
-            f"秘塔工具 {tool_name} 返回失败。",
-            raw=result.model_dump(),
-            query=query,
-        )
-
-    return metaso_ok(tool_name, result.model_dump(), query=query)
+        content = str(row.get("content") or "")
+        out.append({
+            "title": row.get("title") or "",
+            "url": row.get("url") or "",
+            "snippet": row.get("snippet") or "",
+            "summary": row.get("summary") or "",
+            "date": row.get("date") or "",
+            "website": row.get("website") or "",
+            "web_anchor": row.get("web_anchor") or "",
+            "content": _clip(content, content_chars),
+            "content_chars": len(content),
+        })
+    return out
 
 
 @travel_tool
-async def metaso_web_search(
+async def qianfan_web_search(
     q: str,
-    scope: str | None = None,
-    includeSummary: bool = False,
-    includeRawContent: bool = False,
     size: int = 10,
+    recency: str | None = None,
+    include_content: bool = False,
 ) -> dict[str, Any]:
-    """封装秘塔网络搜索能力到本地 travel-mcp。"""
-    if size < 1 or size > 50:
-        return metaso_fail("INVALID_ARGUMENT", "size 必须在 1-50 之间。", query={"q": q})
+    """百度千帆 AI 搜索（web_search）：替代秘塔网页搜索的现查入口。
 
-    arguments: dict[str, Any] = {
-        "q": q,
-        "includeSummary": includeSummary,
-        "includeRawContent": includeRawContent,
-        "size": size,
+    Args:
+        q: 查询词。按千帆的 72 单位口径自动截断（中文算 2）。
+        size: 返回条数 1-50（映射 resource_type_filter[].top_k）。
+        recency: 时间范围，week/month/semiyear/year；不传不限。
+        include_content: 为 True 时 data.webpages[].content 保留截断后的正文，
+            否则该字段置空——模型只需要标题与摘要时别白占上下文。
+    """
+    if size < 1 or size > QIANFAN_TOP_K_MAX:
+        return websearch_fail("INVALID_ARGUMENT", f"size 必须在 1-{QIANFAN_TOP_K_MAX} 之间。", query={"q": q})
+    if recency and recency not in QIANFAN_RECENCY:
+        return websearch_fail("INVALID_ARGUMENT",
+                              f"recency 只能是 {'/'.join(QIANFAN_RECENCY)}。", query={"q": q})
+    if not QIANFAN_API_KEY:
+        return websearch_fail("MISSING_QIANFAN_API_KEY",
+                              "缺少千帆 API Key，请设置 QIANFAN_API_KEY（或 BAIDU_API_KEY）。", query={"q": q})
+
+    query_text = fit_query(q)
+    if not query_text:
+        return websearch_fail("INVALID_ARGUMENT", "q 不能为空。", query={"q": q})
+
+    payload: dict[str, Any] = {
+        "messages": [{"role": "user", "content": query_text}],
+        "search_source": "baidu_search_v2",
+        "resource_type_filter": [{"type": "web", "top_k": size}],
+        "edition": "standard",
     }
-    if scope:
-        arguments["scope"] = scope
+    if recency:
+        payload["search_recency_filter"] = recency
 
-    return await call_metaso_tool(
-        "metaso_web_search",
-        arguments,
-        {
-            "q": q,
-            "scope": scope,
-            "includeSummary": includeSummary,
-            "includeRawContent": includeRawContent,
-            "size": size,
-        },
-    )
+    query = {"q": q, "sent_q": query_text, "size": size, "recency": recency}
+    headers = {"Authorization": f"Bearer {QIANFAN_API_KEY}", "Content-Type": "application/json"}
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=QIANFAN_TIMEOUT) as client:
+            resp = await client.post(QIANFAN_SEARCH_URL, json=payload, headers=headers)
+    except httpx.HTTPError as exc:
+        return websearch_fail("UPSTREAM_HTTP_ERROR", f"请求千帆 AI 搜索失败: {exc}", query=query)
 
+    if resp.status_code != 200:
+        return websearch_fail("UPSTREAM_HTTP_ERROR",
+                              f"千帆 AI 搜索返回 HTTP {resp.status_code}: {resp.text[:300]}",
+                              query=query)
+    try:
+        body = resp.json()
+    except ValueError:
+        return websearch_fail("UPSTREAM_BAD_JSON", "千帆 AI 搜索返回的不是 JSON。", query=query)
 
-@travel_tool
-async def metaso_web_reader(url: str, format: str = "markdown") -> dict[str, Any]:
-    """封装秘塔网页内容读取能力到本地 travel-mcp。"""
-    if format not in {"json", "markdown"}:
-        return metaso_fail("INVALID_ARGUMENT", "format 只能是 json 或 markdown。", query={"url": url})
+    # 千帆把错误也放在 200 里：code 非成功值且没有 references 时才是真失败；
+    # 有 references 就当成功（code 字段文档称只在出错时出现，但不能据此假设出现即失败）。
+    refs = body.get("references") or []
+    if body.get("code") not in QIANFAN_SUCCESS_CODES and not refs:
+        return websearch_fail("UPSTREAM_BUSINESS_ERROR",
+                              f"千帆 AI 搜索失败：{body.get('code')} {body.get('message') or ''}".strip(),
+                              raw=body, query=query)
 
-    arguments = {
-        "url": url,
-        "format": format,
-    }
-    return await call_metaso_tool("metaso_web_reader", arguments, {"url": url, "format": format})
+    pages = normalize_references(refs)
+    if not include_content:
+        for p in pages:
+            p["content"] = ""
+    if not pages:
+        # 空结果不是故障，但调用方要能区分"没查到"与"接口挂了"。
+        return {**websearch_ok({"webpages": [], "request_id": body.get("request_id")}, query=query),
+                "error_code": "UPSTREAM_NO_RESULT"}
+    return websearch_ok({"webpages": pages, "request_id": body.get("request_id")}, query=query)
 
-
-@travel_tool
-async def metaso_chat(message: str, model: str = "fast") -> dict[str, Any]:
-    """封装秘塔智能问答能力到本地 travel-mcp。"""
-    arguments = {
-        "message": message,
-        "model": model,
-    }
-    return await call_metaso_tool("metaso_chat", arguments, {"message": message, "model": model})
 
 @travel_tool
 def get_amap_input_tips(
