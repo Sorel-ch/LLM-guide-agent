@@ -52,6 +52,48 @@ PROPER_PREFIX_RE = re.compile(
     r"^[一-龥]{2,3}?(?:城墙|古城|山|湖|河|江|寺|塔|陵|园|城|镇|街|桥)")
 
 
+AMBIGUOUS_PRICE_RE = re.compile(r"游船|船票|讲解|观光车|索道|套餐|套票|体验|研学|联票|夜游|演出|导览|停车")
+PRICE_RANGE_RE = re.compile(r"\d+(?:\.\d+)?\s*[-~—至到]\s*\d+(?:\.\d+)?\s*元")
+
+
+def price_evidence(fact: dict[str, Any] | None, query: str = "",
+                   status: str = "no_price") -> dict[str, Any]:
+    if not fact:
+        return {"query": query, "match_status": status, "value": None}
+    return {"query": query, "title": fact.get("title"), "url": fact.get("url"),
+            "date": fact.get("date"), "snippet": str(fact.get("text") or "")[:240],
+            "scope": fact.get("scope"), "value": fact.get("value"),
+            "match_status": fact.get("match_status", "matched")}
+
+
+def extract_intercity_fact(origin: str, destination: str,
+                           results: list[tuple[str, dict, dict]]) -> dict[str, Any] | None:
+    """只接受 OD、方向和方式都匹配的单一票价；区间和第三方套餐保留但不入库。"""
+    for tool, args, payload in results:
+        if tool != "metaso_web_search" or not payload.get("ok"):
+            continue
+        query = str(args.get("q") or "")
+        if origin not in query or destination not in query:
+            continue
+        for page in metaso_webpages(payload):
+            text = " ".join(str(page.get(k) or "") for k in ("title", "snippet", "summary"))
+            if origin not in text or destination not in text:
+                continue
+            if not re.search(r"高铁|火车|动车|列车|二等座|一等座", text):
+                continue
+            if PRICE_RANGE_RE.search(text) or re.search(r"机票|酒店|旅游套餐|跟团|第三方", text):
+                continue
+            if re.search(re.escape(destination) + r"(?:到|至|→|—|-)" + re.escape(origin), text):
+                continue
+            match = re.search(r"(?:二等座|硬座|硬卧|一等座)[^。；\n]{0,12}?(\d+(?:\.\d+)?)\s*元", text)
+            if not match:
+                continue
+            return {"value": int(float(match.group(1))), "scope": "person",
+                    "text": text[:240], "title": page.get("title"), "url": page.get("url"),
+                    "date": page.get("date"), "match_status": "matched"}
+    return None
+
+
 def extract_price(name: str, kind: str, results: list[tuple[str, dict, dict]]) -> dict[str, Any] | None:
     for tool, args, payload in results:
         if tool != "metaso_web_search" or not payload.get("ok"):
@@ -87,6 +129,55 @@ def extract_price(name: str, kind: str, results: list[tuple[str, dict, dict]]) -
             if kind == "attraction" and re.search(r"免费|免票|不收门票", text):
                 return {"value": 0, "scope": "person", "text": text[:200]}
     return None
+
+
+def extract_price_evidence(name: str, kind: str,
+                           results: list[tuple[str, dict, dict]]) -> dict[str, Any]:
+    queries = [str(args.get("q") or "") for tool, args, payload in results
+               if tool == "metaso_web_search" and (name in str(args.get("q") or "")
+                                                  or entity_matches(name, str(args.get("q") or "")))]
+    relevant = [(tool, args, payload) for tool, args, payload in results
+                if str(args.get("q") or "") in queries]
+    if not queries:
+        return price_evidence(None, status="no_successful_response")
+    if not any(payload.get("ok") and metaso_webpages(payload) for _t, _a, payload in relevant):
+        return price_evidence(None, query=queries[0], status="no_successful_response")
+    for tool, args, payload in relevant:
+        if not payload.get("ok"):
+            continue
+        for page in metaso_webpages(payload):
+            text = " ".join(str(page.get(k) or "") for k in ("title", "snippet", "summary"))
+            if not entity_matches(name, text):
+                continue
+            fact = _price_near_entity(name, kind, text)
+            if not fact:
+                if kind == "hotel" and not re.search(r"每晚|/晚|元/晚|房价", text):
+                    continue
+                if kind == "attraction" and not re.search(r"门票|票价|免费|免票", text):
+                    continue
+                priced = PRICE_RE.search(text)
+                if priced:
+                    fact = _mk(priced.group("value"), kind, text)
+                elif kind == "attraction" and re.search(r"免费|免票|不收门票", text):
+                    fact = {"value": 0, "scope": "person", "text": text[:200]}
+            if fact:
+                fact.update(query=args.get("q"), title=page.get("title"), url=page.get("url"),
+                            date=page.get("date"),
+                            match_status="ambiguous" if AMBIGUOUS_PRICE_RE.search(text) else "matched")
+                return fact
+    return price_evidence(None, query=queries[0], status="no_price")
+
+
+def extract_intercity_evidence(origin: str, destination: str,
+                               results: list[tuple[str, dict, dict]]) -> dict[str, Any]:
+    fact = extract_intercity_fact(origin, destination, results)
+    if fact:
+        return fact
+    queries = [args.get("q") for tool, args, _payload in results
+               if tool == "metaso_web_search" and origin in str(args.get("q") or "")
+               and destination in str(args.get("q") or "")]
+    return price_evidence(None, query=queries[0] if queries else "",
+                          status="ambiguous" if queries else "no_successful_response")
 
 
 def _price_near_entity(name: str, kind: str, text: str) -> dict[str, Any] | None:

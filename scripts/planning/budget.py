@@ -60,13 +60,14 @@ def enrich_plan(raw: dict[str, Any]) -> dict[str, Any]:
 
     plan = adapt_legacy_plan(raw)
     plan.schema_version = SCHEMA_VERSION
-    report = audit_plan(raw)
+    plan.budget_summary = calculate_budget(plan, party_size=plan.party_size)
+    report = audit_plan(plan.model_dump(exclude_none=True))
     issues = [ValidationIssue.model_validate(i) for i in report["issues"]]
     plan.quality = QualityReport(schema_valid=True,
                                  feasible=not any(i.severity == "error" for i in issues),
                                  issues=issues)
     plan.degraded = plan.degraded or not plan.quality.feasible
-    plan.budget_summary = calculate_budget(plan, party_size=plan.party_size)
+    plan.budget_summary.requires_budget_check = bool(plan.budget_summary.unknown_item_ids)
     # 同时把审计的临时 ID 固定到条目，供编辑与费用待核实项对齐。
     for day in plan.days:
         for idx, item in enumerate(day.timeline):

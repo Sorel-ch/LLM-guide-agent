@@ -144,8 +144,7 @@ def plan_wave1(needs: dict, wiki_text: str, max_external: int) -> list[tuple[str
     city = needs["destination_city"]
     origin_city = needs.get("origin_city") or ""
 
-    need_ticket = bool(needs.get("intercity") or needs.get("need_intercity_ticket")) \
-        and "高铁" not in wiki_text
+    need_ticket = bool(needs.get("intercity") or needs.get("need_intercity_ticket"))
 
     calls: list[tuple[str, dict]] = []
     # 必去点与主题各放宽到 3 个：只检索前两个时，用户写"想看 A、B、C"里的 C
@@ -179,7 +178,9 @@ def plan_wave1(needs: dict, wiki_text: str, max_external: int) -> list[tuple[str
         calls.append(poi_call(f"{city}餐厅", city, 5))
     calls.append(poi_call(f"{city}景点", city, 10))
     metaso_calls = ([("metaso_web_search",
-                      {"q": f"{origin_city or city}到{city} 高铁时刻表 票价", "size": 5})]
+                      {"q": f"{origin_city or city}到{city} {needs.get('date') or ''} 高铁 二等座 票价", "size": 5}),
+                     ("metaso_web_search",
+                      {"q": f"{city}到{origin_city or city} {needs.get('date') or ''} 高铁 二等座 票价", "size": 5})]
                     if need_ticket else [])
     if max_external and max_external > 0:
         calls = calls[:max(4, max_external - len(metaso_calls))]

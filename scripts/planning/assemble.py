@@ -295,6 +295,23 @@ def weather_rows(ext: dict) -> tuple[list[dict], str]:
     return [], "未取得天气预报"
 
 
+def planning_budget_limits(needs: dict[str, Any], pois: dict[str, dict],
+                           selected: list[str], days: int) -> dict[str, Any]:
+    """只按已知费用预留；0 表示预算未知，不把未知住宿/返程当零元。"""
+    budget = int(needs.get("budget_yuan") or 0)
+    party = int(needs.get("party_size") or 1)
+    tickets = sum((_num(pois[n].get("ticket_price")) or 0) * party for n in selected)
+    nights = max(0, days - 1)
+    meals = max(0, days * 2)
+    remainder = max(0, budget - tickets) if budget else 0
+    meal_limit = remainder / max(1, meals * party) if budget else None
+    hotel_limit = remainder / max(1, nights) * 0.65 if budget and nights else None
+    return {"known_ticket_subtotal": tickets, "party_size": party,
+            "meal_per_person_limit": round(meal_limit, 2) if meal_limit is not None else None,
+            "hotel_per_night_limit": round(hotel_limit, 2) if hotel_limit is not None else None,
+            "unknown_reservations_required": nights > 0 or bool(needs.get("intercity"))}
+
+
 def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: list,
                     date_used: str, llm_calls: int, seconds: float,
                     thinking: str, quiet: bool, pre_trimmed: list | None = None) -> dict:
@@ -342,6 +359,8 @@ def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: lis
                    "transport": seg.get("transport"), "cost": cost,
                    "tip": seg.get("tip"), "photo": None, "path": None,
                    "path_status": seg.get("path_status"),
+                   "price_evidence": seg.get("price_evidence"),
+                   "requires_budget_check": bool(seg.get("requires_budget_check")),
                    "location": None, "rating": None, "open_time": None,
                    "verified": src in ("wiki", "amap"),
                    "source": src if src in ("wiki", "amap", "metaso") else "none"}
@@ -410,6 +429,6 @@ def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: lis
         "days": out_days,
         "degraded": False,
     }
-    # 新契约只扩展交付字段，旧 timeline/地图契约不变；历史文件不被回写。
     from .budget import enrich_plan
+    # 新契约只扩展交付字段，旧 timeline/地图契约不变；历史文件不被回写。
     return enrich_plan(raw_plan)
