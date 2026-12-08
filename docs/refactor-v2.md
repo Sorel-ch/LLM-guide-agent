@@ -46,9 +46,10 @@ webapp 从 `planning.pipeline` / `planning.llm` 导入，不再 import plan_agen
   原文不足或模型失败时 `tip` 留空，
   绝不用网页摘要兜底；介绍中的模型输出只作为数据，不提取价格或营业信息。
   `tip` 与核价彻底分离：景点正文只放 wiki 生成介绍，`intro_source` 记录来源页，
-  `price_source="metaso"` 单独记录网络核价；秘塔摘要不再写入景点卡片。
-- `evidence.py`：网页价格归属。解析走 `external.metaso_webpages()`（秘塔返回三层嵌套，
-  不能直接读 `data.webpages`）。带"约/参考/起/均价"的模糊报价仍采用，但按参考价处理，
+  `price_source="qianfan"` 单独记录网络核价；网页摘要不再写入景点卡片。
+- `evidence.py`：网页价格归属。解析走 `external.web_search_pages()`：千帆工具层已把
+  `references[]` 归一成 `data.webpages[]`，旧秘塔三层嵌套（`data.content[0].text` 是 JSON
+  字符串）仍兼容，读历史产物不必改解析。带"约/参考/起/均价"的模糊报价仍采用，但按参考价处理，
   不作为精确官方价；"预约/条约"的"约"不误判。实体匹配允许剥通用类别后缀（"明孝陵景区"→"明孝陵"）、
   "城市+类别+专名"取尾部专名（"南京城墙台城景区"→"台城"），但不同馆不互配、酒店分店严格。
   价格归属用"实体名紧邻价格"定向匹配（多实体摘要里"免费/XX元"不串到隔壁景点）；
@@ -97,6 +98,13 @@ webapp 从 `planning.pipeline` / `planning.llm` 导入，不再 import plan_agen
 - `budget_summary`：`categories`、`known_total`、`unknown_item_ids`、`target`、`over_budget`；
   每类有 `known_subtotal/unknown_item_ids`，未知不等于 0。
 - `quality`：`schema_valid/feasible/issues[{code,severity,message,day,item_id}]`。
+- `requested_days` / `requirements` / `quality_basis`：新方案保留原始需求天数与精简需求快照；
+  `days_count` 只表示实际天数。历史无快照时按 `actual_plan_only` 审计，不宣称满足未知需求。
+- `requirement_coverage`：明确核心饮食偏好按真实最终餐饮名称匹配，未满足会产生 error。
+- `price_evidence`：核价查询、有限摘要、URL、价格口径和 `matched/no_price/no_successful_response/ambiguous`；
+  关联项目价或歧义证据保留但不进已知总价。`requires_budget_check` 标记需预留的未知费用。
+- `degraded`：不可解析或存在质量 error；此时是结构化降级草案，不宜原样执行。
+- 天气按实际行程日期过滤；不覆盖时 `weather_forecast=[]`，预报参考范围与说明仍保留。
 - `edit_candidates`：本次策展台账中可用于前端替换的真实候选，不是服务端白名单。
 - `days[]`：保留 `sights/route_km/detour_ratio/route_note`；折返比是诊断指标，不是否决门。
 - `sources`：可含 `agent_runs/repairs/curation_warnings/gap_asks/sight_trim` 与原有 failures/用量。

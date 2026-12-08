@@ -1,8 +1,12 @@
-"""阶段 B2：确定性取数装配（POI 与秘塔同波并发，天气与路段等坐标就绪后发出）。
+"""阶段 B2：确定性取数装配（POI 与网页搜索同波并发，天气与路段等坐标就绪后发出）。
 
 票价口径：v5 的 POI 只有 business.opentime_week 与 business.rating 可靠，
 biz_ext.price/cost 对景点是空的，business.cost 是人均消费（餐饮可当人均参考，
 住宿实测全空、景点票价必须现查网页）。开放时间/评分要带 show_fields=business,photos。
+
+网页现查走百度千帆 AI 搜索（`qianfan_web_search`，2026-12 起替换额度用尽的秘塔）。
+工具层已把 references[] 归一成 data.webpages[]，这里只读那一种形状；
+旧快照/旧测试里的秘塔三层嵌套（data.content[0].text 是 JSON 字符串）仍兼容解析。
 """
 
 from __future__ import annotations
@@ -10,9 +14,14 @@ from __future__ import annotations
 import json
 import re
 
-from .geo import km_between, lodging_center, same_place, is_transit_stop, tour_stops, _num
+from .geo import km_between, lodging_center, merge_same_place, same_place, is_transit_stop, tour_stops, _num
 from .tools import run_calls
 from .wikilib import wiki_sights
+
+WEB_SEARCH_TOOL = "qianfan_web_search"
+# 秘塔已停用；保留在识别集合里只为读历史产物与 raw/ 快照（raw/ 只读，不重跑）。
+LEGACY_SEARCH_TOOLS = ("metaso_web_search",)
+SEARCH_TOOLS = (WEB_SEARCH_TOOL, *LEGACY_SEARCH_TOOLS)
 
 POI_SHOW_FIELDS = "business,photos"   # 前端卡片要 rating/opentime/photo
 LODGING_TYPECODE = "100000"           # 高德分类编码：住宿服务
@@ -24,9 +33,13 @@ LODGING_KEEP = 5                      # 台账里最多留几条住宿行（按�
 POI_CLOSED_RE = re.compile(r"暂停营业|暂停开放|暂停服务|已?歇业|停业|已关闭|关闭中|停止营业|搬迁|拆迁")
 
 
-def metaso_webpages(payload: dict) -> list[dict]:
-    """秘塔这条链上返回体套了三层：payload.data.content[0].text 是一段 JSON 字符串，
-    解开才是 {credits, total, webpages[]}。直接 json.dumps 整包会让模型看到一堆转义噪音。"""
+def web_search_pages(payload: dict) -> list[dict]:
+    """网页搜索返回 → 统一的 webpages[]。
+
+    千帆工具层已归一成 `data.webpages[]`。旧秘塔返回套了三层
+    （`data.content[0].text` 是一段 JSON 字符串，解开才是 `{webpages[]}`），
+    历史产物与回归夹具仍走这条兜底，避免旧快照读不出来。
+    """
     d = payload.get("data") or {}
     for key in ("webpages", "result"):
         if isinstance(d.get(key), list):
@@ -43,6 +56,10 @@ def metaso_webpages(payload: dict) -> list[dict]:
     except json.JSONDecodeError:
         return []
     return inner.get("webpages") or inner.get("result") or []
+
+
+# 旧名保留给历史调用点（docs/refactor-v2.md 与 raw 快照按这个名字描述返回结构）。
+metaso_webpages = web_search_pages
 
 
 def poi_call(keywords: str, city: str | None = None, offset: int = 5) -> tuple[str, dict]:
@@ -94,8 +111,9 @@ def collect_pois(results: list, pois: dict[str, dict], city: str) -> str | None:
 
 
 def clean_snippet(text: str) -> str:
-    """秘塔的 snippet 里塞满 markdown 图片、链接和换行，直接进上下文等于给模型一屏噪音。
-    实测（成都那次）票价那条摘要前半段全是 `![](https://inews.gtimg.com/...)`。"""
+    """网页摘要里常混着 markdown 图片、链接和换行，直接进上下文等于给模型一屏噪音。
+    实测（成都那次秘塔返回）票价那条摘要前半段全是 `![](https://inews.gtimg.com/...)`；
+    千帆的 content 正文同理由此清洗后才进摘要。"""
     t = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", str(text or ""))
     t = re.sub(r"\[[^\]]*\]\([^)]*\)", " ", t)
     t = re.sub(r"https?://\S+", " ", t)
@@ -108,13 +126,27 @@ def price_signal(text: str) -> int:
     return len(re.findall(r"\d+(?:\.\d+)?\s*(?:元|¥)", t)) * 2 + len(re.findall(r"\d+\s*(?:分钟|小时|分)", t))
 
 
-def metaso_summaries(payload: dict, limit: int = 3) -> list[str]:
-    """挑最有料的几条摘要：先按含价密度排，再按原序补齐。"""
-    pages = metaso_webpages(payload)
+def page_text(page: dict) -> str:
+    """一条网页结果用于判断/取价的文本。
+
+    优先标题 + snippet/summary（短、通常就是摘要）；两者都没有时才退到正文。
+    千帆有时不给 snippet，只给整页 content——那时不带上正文就等于什么都没读到。
+    """
+    text = " ".join(str(page.get(k) or "") for k in ("title", "snippet", "summary")).strip()
+    if text:
+        return text
+    return " ".join(str(page.get(k) or "") for k in ("title", "content")).strip()
+
+
+def web_summaries(payload: dict, limit: int = 3) -> list[str]:
+    """挑最有料的几条摘要：先按含价密度排，再按原序补齐。
+
+    千帆的 snippet 通常比秘塔短，summary 可能为空；正文 content 不进摘要，
+    只在这条结果既无 snippet 也无 summary 时才退而用它的开头。
+    """
     rows = []
-    for w in pages:
-        body = w.get("snippet") or w.get("summary") or w.get("description") or ""
-        text = clean_snippet(body)
+    for w in web_search_pages(payload):
+        text = clean_snippet(page_text(w))
         if not text:
             continue
         title = clean_snippet(w.get("title") or w.get("name") or "（无标题）")
@@ -135,7 +167,7 @@ def resolve_ref(ref: str, pois: dict) -> str | None:
 
 
 def plan_wave1(needs: dict, wiki_text: str, max_external: int) -> list[tuple[str, dict]]:
-    """第一波取数清单（POI + 秘塔）。天气与路段要等 POI 坐标回来才能拼，所以不在这里。
+    """第一波取数清单（POI + 网页搜索）。天气与路段要等 POI 坐标回来才能拼，所以不在这里。
     单独拆出来是为了 web 的"离线预演"：把清单原样给用户看，一条外部请求都不发。
 
     排列只是为了 --max-external 截断时先砍谁：必去点 → 车站 → 高铁站
@@ -144,8 +176,7 @@ def plan_wave1(needs: dict, wiki_text: str, max_external: int) -> list[tuple[str
     city = needs["destination_city"]
     origin_city = needs.get("origin_city") or ""
 
-    need_ticket = bool(needs.get("intercity") or needs.get("need_intercity_ticket")) \
-        and "高铁" not in wiki_text
+    need_ticket = bool(needs.get("intercity") or needs.get("need_intercity_ticket"))
 
     calls: list[tuple[str, dict]] = []
     # 必去点与主题各放宽到 3 个：只检索前两个时，用户写"想看 A、B、C"里的 C
@@ -156,7 +187,7 @@ def plan_wave1(needs: dict, wiki_text: str, max_external: int) -> list[tuple[str
     # 只搜 `{city}站` 拿到的是普速站（成都那次连"成都站(建设中)"都进来了），
     # 高铁到达站基本都叫 `{city}东站/南站/北站`，单独补一次检索。
     calls.append(poi_call(f"{city}高铁站", city, 4))
-    # 出发地**不再检索坐标**：城际段降级成纯信息条（下面那条秘塔查询给车次与票价），
+    # 出发地**不再检索坐标**：城际段降级成纯信息条（下面那条网页搜索给车次与票价），
     # 地图上不含起点；跨城 direction 腿只给得出"地铁1号线>5号线…169 分"这种
     # 数值真但不能当城际用的方案（模型照它编过高铁车次）。
     # 多日题要给更多候选点：只取 3 个时第二天往往一个坐标都没有（宁波两日实测）。
@@ -168,6 +199,9 @@ def plan_wave1(needs: dict, wiki_text: str, max_external: int) -> list[tuple[str
     # 排在它后面的酒店检索就整批进不了模型视野（成都实测：上下文里 0 条住宿服务）。
     if (_num(needs.get("days")) or 1) >= 2:
         calls.append(poi_call(f"{city}酒店", city, 5))
+    # 核心饮食原词有独立检索位，不能被泛化的“美食/景点”查询挤掉。
+    for preference in (needs.get("core_food_preferences") or [])[:3]:
+        calls.append(poi_call(f"{city}{preference}", city, 8))
     for th in (needs.get("themes") or [])[:3]:
         calls.append(poi_call(f"{city}{th}", city, 5))
     # 题目没点"美食"也得有餐厅可写：prompt 要求餐饮这一类必须出现，没有台账条目撑着，
@@ -175,17 +209,19 @@ def plan_wave1(needs: dict, wiki_text: str, max_external: int) -> list[tuple[str
     if not any(re.search(r"[食餐吃菜味]", str(th)) for th in (needs.get("themes") or [])):
         calls.append(poi_call(f"{city}餐厅", city, 5))
     calls.append(poi_call(f"{city}景点", city, 10))
-    metaso_calls = ([("metaso_web_search",
-                      {"q": f"{origin_city or city}到{city} 高铁时刻表 票价", "size": 5})]
+    search_calls = ([("qianfan_web_search",
+                      {"q": f"{origin_city or city}到{city} {needs.get('date') or ''} 高铁 二等座 票价", "size": 5}),
+                     ("qianfan_web_search",
+                      {"q": f"{city}到{origin_city or city} {needs.get('date') or ''} 高铁 二等座 票价", "size": 5})]
                     if need_ticket else [])
     if max_external and max_external > 0:
-        calls = calls[:max(4, max_external - len(metaso_calls))]
-    return calls + metaso_calls
+        calls = calls[:max(4, max_external - len(search_calls))]
+    return calls + search_calls
 
 
 def gather_external(needs: dict, wiki_text: str, max_external: int, quiet: bool,
                     facts: list[str] | None = None) -> dict:
-    """POI 与秘塔同一波并发，秘塔摘要也参与选枢纽。
+    """POI 与网页搜索同一波并发，网页摘要也参与选枢纽。
     天气与路段仍排在 POI 之后，那是坐标依赖，不是顺序约束。
     max_external<=0 表示不限；>0 时只按截断顺序砍 POI。
 
@@ -200,11 +236,11 @@ def gather_external(needs: dict, wiki_text: str, max_external: int, quiet: bool,
     pois: dict[str, dict] = {}
     adcode = collect_pois(wave1, pois, city)
 
-    # hints：--fact 与秘塔摘要都参与选枢纽
+    # hints：--fact 与网页摘要都参与选枢纽
     hints = " ".join(facts or [])
     for t_name, _args, payload in wave1:
-        if t_name == "metaso_web_search" and payload.get("ok"):
-            hints += "\n" + "\n".join(metaso_summaries(payload))
+        if t_name in SEARCH_TOOLS and payload.get("ok"):
+            hints += "\n" + "\n".join(web_summaries(payload))
 
     wave2: list[tuple[str, dict]] = []
     if adcode:
@@ -253,7 +289,7 @@ def pick_legs(needs: dict, pois: dict, budget: int, adcode: str | None = None,
     这条链**不含出发地→枢纽的跨城腿**——高德给这种 OD 只给得出
     "地铁 1 号线 > 5 号线 > 轨道交通 1 号线，169 分"，数值真但不能当城际用，
     模型照着它编高铁车次与票价（实测两轮都栽在这条腿上）。
-    2026-10-18 城际段降级为纯信息条（车次/票价走秘塔，地图上不含起点），这条腿彻底不再请求。
+    2026-10-18 城际段降级为纯信息条（车次/票价走网页搜索，地图上不含起点），这条腿彻底不再请求。
     budget<=0 表示不限路段条数。
     """
     dest_city = needs.get("destination_city") or ""
@@ -299,28 +335,14 @@ def pick_legs(needs: dict, pois: dict, budget: int, adcode: str | None = None,
         return any(m and (m in n or n in m) for m in must)
 
     def merge_sights(names: list[str]) -> list[str]:
-        """同地点归组，每组只留一个代表。代表先看 must_visit 命中，其次看高德评分。
-        成都实测：30 条台账里 `成都大熊猫繁育研究基地`(4.8) 与 `成都大熊猫博物馆`(4.4) 会并进
-        同一组，按"名字最短"来留会选成博物馆，链条起点就错了——所以用评分，不用长度。"""
-        reps: list[str] = []
-        groups: dict[str, list[str]] = {}
-        for s in names:
-            g = next((r for r in reps if same_place(r, s) or dist(r, s) < 400), None)
-            if g is None:
-                reps.append(s)
-                groups[s] = [s]
-            else:
-                groups[g].append(s)
-        return [sorted(groups[r], key=lambda n: (not hit_must(n),
-                                                 -float(pois[n].get("rating") or 0)))[0]
-                for r in reps]
+        return merge_same_place(names, pois)
 
     sights = merge_sights(sights)
     if not sights:
         return []
 
     seed = next((s for s in sights if hit_must(s)), sights[0])
-    # hints 里除了 --fact 还混有秘塔摘要：摘要里"绍兴东站/绍兴站"混着出现，
+    # hints 里除了 --fact 还混有网页摘要：摘要里"绍兴东站/绍兴站"混着出现，
     # 子串命中会把枢纽选成上虞方向的绍兴东（实测烧掉一条 156 分废腿）——这个风险照旧存在。
     def hinted(s: str) -> str | None:
         cands = [s] + ([s[:-1]] if s.endswith("站") else [])

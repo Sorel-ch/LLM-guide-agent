@@ -6,7 +6,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from planning.experts import hospitality_for_day, parse_curation
-from planning.geo import km_between
+from planning.geo import km_between, same_place
+from planning.requirements import preserve_core_preferences
+from planning.routing import order_selected
+from planning.schedule import adjacent_leg_requests, fill_transit
 from planning.quality import correct_item_types, repair_opening
 from planning.orchestrator import run_curated_plan
 from planning.schedule import schedule_day
@@ -43,10 +46,11 @@ def test_selection():
 
 def test_orchestrator_with_introductions():
     import planning.orchestrator as orch
-    saved = (orch.llm, orch.adjacent_legs, orch.run_calls, orch.collect_wiki_sources)
+    saved = (orch.llm, orch.run_calls, orch.collect_wiki_sources)
     calls = []
     page = {"webpages": [{"title": "动漫馆攻略", "snippet": "动漫馆门票 20 元"}]}
     payload = {"ok": True, "data": {"content": [{"type": "text", "text": json.dumps(page)}]}}
+    # 秘塔形状的旧夹具：解析层仍要兼容历史产物（新请求走 qianfan_web_search）。
     ext = {"pois": POIS, "adcode": "310100", "legs": [], "external_count": 0,
            "results": [("metaso_web_search", {"q": "上海 动漫馆 门票"}, payload)]}
 
@@ -65,7 +69,6 @@ def test_orchestrator_with_introductions():
         from planning import introductions
         original_intro_llm = introductions.llm
         introductions.llm = fake_llm
-        orch.adjacent_legs = lambda *a, **k: []
         orch.run_calls = lambda *a, **k: []
         orch.collect_wiki_sources = lambda *a, **k: {
             "动漫馆": {"path": "wiki/pois/动漫馆.md", "title": "动漫馆", "content": "动漫馆的 wiki 原始介绍，展品丰富。"},
@@ -77,12 +80,13 @@ def test_orchestrator_with_introductions():
         assert "days" in plan, plan
         item = next(i for i in plan["days"][0]["timeline"] if i["name"] == "动漫馆")
         assert item["tip"] == "一段 wiki 景点介绍。", item
-        assert item["cost"] == 20 and item["price_source"] == "metaso"
+        # 核价一律走千帆，price_source 记数据源而不是页面形状；旧秘塔夹具仍能解析出价。
+        assert item["cost"] == 20 and item["price_source"] == "qianfan"
         assert item["source"] == "wiki" and item["intro_source"] == "wiki/pois/动漫馆.md"
         assert plan["sources"]["introductions"]["generated"] == 2
         assert len(calls) == 2
     finally:
-        orch.llm, orch.adjacent_legs, orch.run_calls, orch.collect_wiki_sources = saved
+        orch.llm, orch.run_calls, orch.collect_wiki_sources = saved
         introductions.llm = original_intro_llm
 
 
@@ -98,7 +102,9 @@ def test_cross_city_matching():
         ("陆家嘴中心", "上海", {"陆家嘴": "陆家嘴是上海金融中心。"}, "陆家嘴"),
         ("宁波博物院", "宁波", {"宁波博物馆": "宁波博物馆是一座综合性博物馆。"}, "宁波博物馆"),
     ]
-    for name, city, entries, expected in positives:
+    for name, city, entries, expected in positives + [
+        ("七里山塘景区", "苏州", {"山塘历史街区": "山塘历史街区保留传统水乡风貌。"}, "山塘历史街区"),
+        ("平江路", "苏州", {"平江历史街区": "平江历史街区沿河而建。"}, "平江历史街区")]:
         assert match_entry(name, entries, city)[0] == expected, name
     # 防错配：主景点/子景点歧义、不同分馆、整座城墙与复合名都不能硬配。
     assert match_entry("南京城墙台城景区", {"南京城墙": "整座城墙。"}, "南京") is None
@@ -126,26 +132,82 @@ def test_orchestrator():
     ext = {"pois": POIS, "adcode": "310100", "results": [], "legs": [], "external_count": 0}
     orch.llm = lambda *a, **k: {"text": json.dumps({"selected": [{"candidate_id": "动漫馆"},
         {"candidate_id": "老街"}]}), "seconds": 0.1}
-    orch.adjacent_legs = lambda *a, **k: []
-    orch.run_calls = lambda *a, **k: []   # 零网络：周边搜与核价请求一律不落外部
+    # 零网络：周边搜、核价与补腿一律不落外部。补腿若真发请求，相邻路段会标 missing，
+    # 质量检查据此记 local_leg_unmeasured(error) → degraded=true，这是预期的失败信号。
+    orch.run_calls = lambda *a, **k: []
     orch.collect_wiki_sources = lambda *a, **k: {}
     marks = []
     plan = run_curated_plan(needs={"destination_city": "上海", "days": 1, "themes": ["动漫"],
                                   "budget_yuan": 500}, question="测试", ext=ext, pages=[],
                             start_date="2026-11-20", thinking="off", quiet=True,
                             max_external=32, mark=marks.append)
-    assert not plan["degraded"] and plan["days_count"] == 1
+    assert plan["days_count"] == 1
+    # 零网络时补腿必然缺测，产物要如实报 degraded，而不是假装可执行。
+    assert plan["degraded"]
+    assert any(i["code"] == "local_leg_unmeasured" for i in plan["quality"]["issues"])
     assert plan["schema_version"] == 2
     assert plan["sources"]["llm_calls"] == 1
     assert all(i["name"] != "虚构点" for i in plan["days"][0]["timeline"])
     assert plan["budget_summary"]["known_total"] > 0
 
 
-if __name__ == "__main__":
-    test_selection()
-    test_orchestrator()
-    test_orchestrator_with_introductions()
-    test_cross_city_matching()
+def test_requirement_structure_and_preferences():
+    points = {
+        "西湖": poi("风景名胜", 120.14, 30.25),
+        "西湖风景名胜区": poi("风景名胜", 120.141, 30.251),
+        "雷峰塔": poi("风景名胜", 120.15, 30.24),
+        "北山街": poi("风景名胜", 120.16, 30.26),
+    }
+    assert not same_place("西湖", "西湖风景名胜区")
+    assert same_place("西湖-游客中心", "西湖")
+    assert not same_place("西湖-停车场", "雷峰塔-停车场")
+    assert len(order_selected(list(points), points, 3, None)["days"]) == 3
+    insufficient = order_selected(["西湖", "雷峰塔"], points, 3, None)
+    assert len(insufficient["days"]) == 3 and insufficient["thin_days"]
+    assert preserve_core_preferences({"themes": ["美食", "景点"]}, "成都三日游，想吃火锅")["themes"][-1] == "火锅"
+    restaurants = {
+        **points, "普通餐厅": poi("餐饮服务", 120.14, 30.25, 30),
+        "近火锅": poi("餐饮服务", 120.15, 30.25, 60),
+        "远火锅": poi("餐饮服务", 121.0, 31.0, 60),
+    }
+    chosen = hospitality_for_day(["西湖", "雷峰塔"], restaurants, km_between,
+                                 core_food_preferences=["火锅"])
+    assert "火锅" in chosen["lunch"] and "火锅" in chosen["dinner"]
+    groups = [{"day": 1, "items": [
+        {"name": "西湖", "type": "attraction", "start_time": "09:00", "end_time": "10:30"},
+        {"name": "晚间餐厅", "type": "meal", "start_time": "11:40", "end_time": "12:30"},
+        {"name": "雷峰塔", "type": "attraction", "start_time": "12:30", "end_time": "14:00"}]}]
+    local = {**points, **{k: v for k, v in POIS.items() if k in ("晚间餐厅", "午间餐厅")}}
+    repair_opening(groups, local)
+    assert groups[0]["items"][1]["name"] == "午间餐厅"
+    cap_groups = [{"day": 1, "items": [{"name": f"P{i}", "type": "attraction"} for i in range(13)]}]
+    cap_pois = {f"P{i}": poi("风景名胜", 120 + i / 100, 30) for i in range(13)}
+    calls, truncated = adjacent_leg_requests(cap_groups, cap_pois, None, "杭州")
+    assert len(calls) == 10 and len(truncated) == 2
+    fill_transit(cap_groups, [], truncated)
+    # fill_transit 把交通段插在停留点之间，所以最后一条是 P12 本身；被截断的相邻对
+    # 是末尾两条腿（P10→P11、P11→P12），它们要显式标 missing 而不是被直接拼掉。
+    exhausted = [it for it in cap_groups[0]["items"] if it.get("tip") == "leg_budget_exhausted"]
+    assert [it["name"] for it in exhausted] == ["P10→P11", "P11→P12"]
+    assert all(it["path_status"] == "missing" for it in exhausted)
+    from planning.assemble import weather_rows
+    ext = {"results": [("get_amap_weather", {}, {"ok": True, "data": {"forecasts": [
+        {"reporttime": "2026-12-08", "casts": [{"date": "2026-12-08", "dayweather": "晴",
+        "nightweather": "晴", "nighttemp": 1, "daytemp": 8, "daypower": "1", "nightpower": "1"}]}]}})]}
+    forecast, note = weather_rows(ext, "2026-12-12", "2026-12-14")
+    assert forecast == [] and "未覆盖行程" in note and ext["weather_reference"]["dates"] == ["2026-12-08"]
+    from planning.assemble import build_plan_json
+    assembled = build_plan_json({"destination_city": "上海", "days": 1}, "测试",
+        '{"days":[{"day":1,"items":[{"name":"动漫馆","type":"attraction","source":"amap"}]}]}',
+        {"pois": POIS, "results": [], "external_count": 0}, [], "2026-12-12", 0, 0, "off", True)
+    assert assembled["requested_days"] == 1 and assembled["quality_basis"] == "stored_requirements"
+    missing = build_plan_json({"destination_city": "上海", "days": 1}, "测试",
+        '{"days":[{"day":1,"items":[{"name":"动漫馆","type":"attraction","source":"amap"},{"name":"动漫馆→老街","type":"transit","path_status":"missing"},{"name":"老街","type":"attraction","source":"amap"}]}]}',
+        {"pois": POIS, "results": [], "external_count": 0}, [], "2026-12-12", 0, 0, "off", True)
+    assert missing["days"][0]["timeline"][1]["path_status"] == "missing"
+
+
+def test_introductions_and_schedule():
     from planning.introductions import collect_wiki_sources, generate_introductions, match_entry
     city = "| see | 台城 | 1 | 2 | 3 | 4 | 台城位于玄武湖南岸，是南京古城墙保存较完整的一段，可以登城观赏湖光山色。 |\n"
     assert match_entry("南京城墙台城景区", {"台城": "台城位于玄武湖南岸。"})
@@ -165,10 +227,21 @@ if __name__ == "__main__":
     failed, report = generate_introductions(["台城"], [], thinking="off", sources=src,
         llm_call=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("模型不可用")))
     assert not failed and report["llm_calls"] == 1 and "warning" in report
-    day = {"day": 1, "items": [{"name": "杭州→南京", "type": "transit"},
+    # 城际段（path_status=cross_city）不排时刻，留 None；本地首段按 09:00 起排。
+    day = {"day": 1, "items": [{"name": "杭州→南京", "type": "transit", "path_status": "cross_city"},
            {"name": "景点", "type": "attraction"}, {"name": "午餐", "type": "meal"},
            {"name": "晚餐", "type": "meal"}]}
     schedule_day(day, [])
-    assert day["items"][0]["start_time"] == "07:30" and day["items"][0]["end_time"] == "09:00"
+    assert day["items"][0].get("start_time") is None and day["items"][0].get("end_time") is None
+    assert day["items"][1]["start_time"] == "09:00"
     assert day["items"][2]["start_time"] == "11:30" and day["items"][3]["start_time"] == "17:00"
+
+
+if __name__ == "__main__":
+    test_selection()
+    test_orchestrator()
+    test_orchestrator_with_introductions()
+    test_cross_city_matching()
+    test_requirement_structure_and_preferences()
+    test_introductions_and_schedule()
     print("6 组策展与景点介绍测试通过")

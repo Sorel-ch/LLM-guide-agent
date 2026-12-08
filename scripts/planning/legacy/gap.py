@@ -1,6 +1,6 @@
 """legacy 阶段 D：补查轮（代码算必查缺口 + 模型递清单，合并后执行）。
 
-POI/天气 → 路段 → 秘塔 的分批只是坐标解析依赖，不是校验。
+POI/天气 → 路段 → 网页搜索 的分批只是坐标解析依赖，不是校验。
 """
 
 from __future__ import annotations
@@ -18,19 +18,19 @@ from ..tools import run_calls
 # 补查轮里模型爱加引号的数字参数，按工具列出只修类型（不做范围夹取）。
 NUMERIC_ARGS = {"get_amap_poi_search": ("offset", "page", "radius"),
                 "get_amap_direction": ("strategy", "cartype", "nightflag", "alternative_route"),
-                "metaso_web_search": ("size",)}
+                "qianfan_web_search": ("size",)}
 
 SYSTEM_GAP = (
     "你只做缺口清单，不要改方案、不要解释。给你【题目】【已有数据】【初稿】，"
     "找出初稿里明显单薄或缺数据的地方，按 JSON 输出：\n"
     '{"asks":[{"tool":"get_amap_poi_search|get_amap_direction|get_amap_weather|'
-    'metaso_web_search","args":{...},"why":"缺什么"}]}\n'
+    'qianfan_web_search","args":{...},"why":"缺什么"}]}\n'
     "args 的键名必须照抄工具签名，写错就整条作废：\n"
     "  get_amap_poi_search: keywords, city, offset, show_fields\n"
     "  get_amap_direction: origin, destination, mode(walking|transit|driving), city1, city2"
     "（city1/city2 只认 adcode 如 510100，写城市名会整条失败；不知道就别写，管线会补）\n"
     "  get_amap_weather: city(adcode), extensions\n"
-    "  metaso_web_search: q, size, scope（问题放 q，不要写 query）\n"
+    "  qianfan_web_search: q, size, recency（问题放 q，不要写 query；recency 可选 week/month/semiyear/year）\n"
     "优先补金额最大的那几笔缺口（城际车票、门票、当日住宿）。"
     "如果下面给了【代码已经排进队列的缺口】，那些我们已经在查了，不要重复列，"
     "你只补自己判断出来的其它缺口。"
@@ -54,8 +54,8 @@ def gap_calls(asks: list) -> tuple[list, list[str]]:
         args = item.get("args")
         if not isinstance(args, dict):
             args = {}
-        # 秘塔的参数名是 q，模型按直觉写 query（实测一轮 4 条全因此作废）。
-        if tool.startswith("metaso") and "q" not in args and args.get("query"):
+        # 网页搜索的参数名是 q，模型按直觉写 query（秘塔时期实测一轮 4 条全因此作废）。
+        if tool in ("qianfan_web_search", "metaso_web_search") and "q" not in args and args.get("query"):
             args = {**args, "q": args.pop("query")}
         # 数字参数模型常写成字符串（"size":"5"），工具内部拿它跟 int 比大小就 TypeError，
         # 一条本来有效的补查就这么丢了。这里只修类型，不做白名单与夹取。
@@ -117,13 +117,13 @@ def forced_gap_asks(draft: str, pois: dict, city: str, year: str, cap: int = 8) 
             continue
         has_price = poi.get("price") or poi.get("cost")
         if kind == "attraction" and not has_price:
-            asks.append({"tool": "metaso_web_search", "why": f"「{name}」门票价高德不给，要现查网页",
+            asks.append({"tool": "qianfan_web_search", "why": f"「{name}」门票价高德不给，要现查网页",
                          "args": {"q": f"{name} 门票 价格 {year}", "size": 5}})
         elif kind == "hotel" and not has_price:
-            asks.append({"tool": "metaso_web_search", "why": f"「{name}」房价高德 business.cost 为空，要现查",
+            asks.append({"tool": "qianfan_web_search", "why": f"「{name}」房价高德 business.cost 为空，要现查",
                          "args": {"q": f"{city} {name} 一晚 房价 {year}", "size": 5}})
         elif kind == "meal" and not has_price:
-            asks.append({"tool": "metaso_web_search", "why": f"「{name}」人均没给，补一次网页",
+            asks.append({"tool": "qianfan_web_search", "why": f"「{name}」人均没给，补一次网页",
                          "args": {"q": f"{name} 人均 消费 {city}", "size": 5}})
         if len(asks) >= cap:
             break
@@ -133,7 +133,7 @@ def forced_gap_asks(draft: str, pois: dict, city: str, year: str, cap: int = 8) 
 def gap_round(context: str, question: str, pois: dict, city: str, adcode: str | None,
               limit: int, thinking: str, quiet: bool, draft: str = "") -> dict:
     """一轮补查：代码先算出必查缺口，LLM 再补它自己的判断，合并后原样执行，
-    按 POI/天气 → 路段 → 秘塔 分三小批，让路段能用上同批里刚补查到的坐标（成都实测：一起发就解析不到坐标）。
+    按 POI/天气 → 路段 → 网页搜索 分三小批，让路段能用上同批里刚补查到的坐标（成都实测：一起发就解析不到坐标）。
     limit<=0 表示不限条数，>0 只截清单长度（代码算出的缺口优先占额度）。
     asks 为空时一次外部调用都不发。
     """
@@ -187,7 +187,7 @@ def gap_round(context: str, question: str, pois: dict, city: str, adcode: str | 
         second.append((tool, a))
     results += run_calls(second, quiet)
 
-    third = [c for c in calls if c[0].startswith("metaso")]
+    third = [c for c in calls if c[0] in ("qianfan_web_search", "metaso_web_search")]
     results += run_calls(third, quiet)
 
     return {"llm": res, "asks": asks, "forced": len(forced),

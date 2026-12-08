@@ -62,14 +62,38 @@ def audit_plan(raw: dict[str, Any]) -> dict[str, Any]:
     per_day: list[dict[str, Any]] = []
 
     if not plan.degraded:
-        expected = plan.days_count
+        expected = plan.requested_days or plan.days_count
         actual = [d.day for d in plan.days]
         if actual != list(range(1, len(actual) + 1)) or (expected and expected != len(actual)):
-            issues.append(issue("day_count", f"声明 {expected} 天，实际分组为 {actual}", severity="error"))
+            issues.append(issue("day_count", f"需求 {expected} 天，实际分组为 {actual}", severity="error"))
+        if not actual:
+            issues.append(issue("no_itinerary", "没有可交付的真实行程", severity="error"))
 
+    if plan.budget_summary and plan.budget_summary.over_budget:
+        issues.append(issue("over_budget", f"已知全程费用 {plan.budget_summary.known_total} 元超过预算 {plan.budget_yuan} 元",
+                            severity="error"))
+    if plan.budget_summary:
+        lodging = plan.budget_summary.categories.get("lodging")
+        intercity = plan.budget_summary.categories.get("intercity_transport")
+        if lodging and lodging.unknown_item_ids:
+            issues.append(issue("unknown_lodging_price", "住宿未取得可靠房价，预算需另行预留"))
+        if intercity and intercity.unknown_item_ids:
+            issues.append(issue("unknown_intercity_price", "城际交通未取得可靠票价，预算需另行预留"))
+    if plan.requirements and plan.requirements.get("intercity"):
+        origin = str(plan.requirements.get("origin_city") or plan.requirements.get("origin") or "")
+        expected_legs = {f"{origin}→{plan.destination}", f"{plan.destination}→{origin}"}
+        actual_legs = {item.name for day in plan.days for item in day.timeline
+                       if item.type == "transit" and item.path_status == "cross_city"}
+        for missing in expected_legs - actual_legs:
+            issues.append(issue("intercity_missing", f"缺少跨城行程：{missing}", severity="error"))
     for day in plan.days:
         previous_end: int | None = None
-        day_issues = 0
+        previous_stop = None
+        missing_local_leg = False
+        raw_day = next((d for d in raw.get("days", []) if d.get("day") == day.day), {})
+        if not plan.degraded and not raw_day.get("timeline") and not raw_day.get("items"):
+            issues.append(issue("empty_day", f"第 {day.day} 天没有足够的真实候选，未生成空白行程",
+                                day=day.day, severity="error"))
         for idx, item in enumerate(day.timeline):
             item_id = item.item_id or f"d{day.day}-i{idx}"
             item_count += 1
@@ -101,8 +125,35 @@ def audit_plan(raw: dict[str, Any]) -> dict[str, Any]:
                 path_hashes.add(digest)
             if item.path_status:
                 path_counts[item.path_status] += 1
+            if item.type == "transit":
+                from .legs import split_leg_names
+                parts = split_leg_names(item.model_dump())
+                if previous_stop and len(parts) == 2 and item.path_status != "cross_city":
+                    if parts[0] != previous_stop.name:
+                        issues.append(issue("leg_endpoint_mismatch",
+                                            f"交通段起点 {parts[0]} 与前一停留点 {previous_stop.name} 不一致",
+                                            day=day.day, item_id=item_id, severity="error"))
+                    if item.path_status == "missing":
+                        missing_local_leg = True
+                previous_stop = None
+            elif item.location:
+                if previous_stop and previous_stop.location:
+                    issues.append(issue("adjacent_leg_missing",
+                                        f"{previous_stop.name}→{item.name} 没有本地交通段",
+                                        day=day.day, item_id=item_id, severity="error"))
+                previous_stop = item
+            else:
+                previous_stop = item
         if not plan.degraded:
-            raw_day = next((d for d in raw.get("days", []) if d.get("day") == day.day), {})
+            preferences = (plan.requirements or {}).get("core_food_preferences") or []
+            for preference, coverage in plan.requirement_coverage.items():
+                if preference in preferences and coverage.get("status") == "unsatisfied":
+                    issues.append(issue("core_preference_unsatisfied",
+                                        f"核心偏好未满足：{preference}", severity="error"))
+        if missing_local_leg:
+            issues.append(issue("local_leg_unmeasured", "当天有相邻路段未取得实测路线",
+                                day=day.day, severity="error"))
+        if not plan.degraded:
             if "sights" not in raw_day:
                 unknown["sights"] += 1
             elif not 2 <= day.sights <= 3:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
-from .budget import calculate_budget
+from .budget import calculate_budget, enrich_plan
 from .models import Location, PlanDocument, adapt_legacy_plan
 
 
@@ -83,7 +83,7 @@ def revise_plan(raw: dict[str, Any], base_revision: int,
     # 修改相邻顺序后旧腿可能不再对应，未重测时只能标 missing。
     plan.sources.setdefault("edit_history", []).append(
         {"revision": plan.revision, "operations": operations, "llm_calls": 0, "external_calls": 0})
-    return plan.model_dump(exclude_none=True)
+    return enrich_plan(plan.model_dump(exclude_none=True))
 
 
 class RevisionConflict(Exception):

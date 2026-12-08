@@ -60,7 +60,7 @@ photo/location/path / 景点=x/x/x / 折返比`。逐条验收口径：
 
 **额度与本机安全**：
 
-- 高德/秘塔是个人免费额度。调试优先用 `--offline`、`--skip-llm` 和 15 分钟同参数缓存
+- 高德/百度千帆是个人免费额度。调试优先用 `--offline`、`--skip-llm` 和 15 分钟同参数缓存
   （`TRAVEL_DEDUP_TTL`，设 0 关闭），不为"把数据补全"扫库。
 - `.env` 里是真实 Key（已 gitignore）：不提交、不贴进对话、文档或快照。
 - 服务只监听 `127.0.0.1:8300`、无鉴权：不要挂公网，不要改成 `--host 0.0.0.0`。
@@ -100,19 +100,19 @@ photo/location/path / 景点=x/x/x / 折返比`。逐条验收口径：
 5. 规划时只查不改。网页版与 CLI 都走 Query 路径，没有任何写库分支。
 6. 时效性敏感信息（门票、营业时间、交通管制、天气结论）一律以本次现查为准；
    `wiki/` 只提供背景与线索，不要把过期页面包装成"已核实"。
-7. 高德/秘塔是个人免费额度：按剩余额度分配调用，不做批量补数，不为"把数据补全"扫库。
+7. 高德/百度千帆是个人免费额度：按剩余额度分配调用，不做批量补数，不为"把数据补全"扫库。
 8. 网页版只跑在本机 `127.0.0.1:8300`，无鉴权，不要建议挂公网。
 
 知识页格式、快照命名与互链规则见 `schema/schema.md`——那是**人工维护** wiki 时遵守的契约。
 
 ## Query（规划）流程
 
-顺序固定为 **先查 wiki → 再用高德/秘塔补数 → 最后综合**：
+顺序固定为 **先查 wiki → 再用高德/千帆搜索补数 → 最后综合**：
 
 1. 先读导航区（`wiki/index.md` 的"城市/POI/路线"三节，或 `read_index("curated")`）定位相关
    页面，再用 `read_page` / `read_pages` 加载需要的页，不要全库扫读。
 2. 库里没有的、以及 `meta.warnings` 点出的（过 `valid_until`、`coord_status: unverified`），
-   现场调用 `get_amap_*` / `metaso_*` 补齐，再据此修正结论。
+   现场调用 `get_amap_*` / `qianfan_web_search` 补齐，再据此修正结论。
 3. 给出规划时区分信息来源：哪些出自 wiki（可追溯、有快照）、哪些是本次现查（只对当场有效），
    不要把现查结果包装成库里的既有事实。
 4. 实时决策（今天去哪、带不带伞）永远以 `get_amap_weather`、`get_amap_direction`
@@ -145,7 +145,7 @@ Query **没有写库分支**：不建页、不改页、不动 `index.md`/`log.md
 
 `read_index("seeds")` 与 `"all"` 返回 **13.4 万字符**（1739 个种子页清单），
 在有限调用预算下不要调用，只有人工巡检全库时才用。
-返回的 `meta.warnings` 会把"已过期""坐标未核验"直接说给调用方，调用方据此决定转调高德/秘塔。
+返回的 `meta.warnings` 会把"已过期""坐标未核验"直接说给调用方，调用方据此决定转调高德/千帆搜索。
 
 ## v2 受控策展（当前默认，2026-11-19；2026-11-23 模块化）
 
@@ -154,8 +154,8 @@ A 澄清/B1 wiki/B2 共享取数保持不变，随后只让 LLM 从真实候选 
 代码负责分天、餐宿、相邻路段、排程、营业冲突、预算与校验。
 景点卡片文字由 `introductions.py` 按已选景点读取 wiki 原文，再由 1 次批量 LLM 生成短介绍；
 名称归一只允许有限别名且必须唯一命中；不通用拆 `-`/`·`（天一阁·月湖不能拆成天一阁）。
-原文不足或调用失败时留空，**不得用秘塔核价摘要回填**。介绍与价格分别记录
-`intro_source` / `price_source`，秘塔只负责核价。带 `needs` 时正常为 2 次 LLM
+原文不足或调用失败时留空，**不得用网页核价摘要回填**。介绍与价格分别记录
+`intro_source` / `price_source`，网页搜索只负责核价。带 `needs` 时正常为 2 次 LLM
 （另有澄清则再加 1 次）；`--pipeline legacy` 只作旧行为对照。
 **curated 是完整默认路径**：CLI 不带 `--json` 也直接出 final_plan 并落盘；
 `--offline` 会按所选管线打印各自的文案（curated 说明"澄清+策展+wiki 介绍，其余代码执行"）。
@@ -194,7 +194,7 @@ webapp 从 `planning.pipeline` 导入 `run_plan`/`save_plan`，从 `planning.llm
 
 ```
 .venv/Scripts/python.exe scripts/plan_agent.py "题目原文" --pipeline legacy [--json] [--date 2026-10-08]
-    # A 澄清+抽取 → B1 本地读 wiki → B2 取数（POI+秘塔同波，天气+路段排其后）
+    # A 澄清+抽取 → B1 本地读 wiki → B2 取数（POI+千帆搜索同波，天气+路段排其后）
     # → C 初稿 → D 补查清单 → E 终稿 →（--json 时）F 转 final_plan
     # 默认 4 次 LLM（澄清+抽取/初稿/补查/终稿）；多日题分块失败会再加 1 次按天整理
     # --offline 看调用清单；--skip-llm 只跑到 B；--needs '<JSON>' 跳过抽取；--json 出结构化方案
@@ -239,7 +239,8 @@ webapp 从 `planning.pipeline` 导入 `run_plan`/`save_plan`，从 `planning.llm
   （第二波才回来），台账名额轮不到它——所以渲染前要把"离游览区最近的至多 5 家"提到前面，
   并且半径卡空时要退回"只按最近几家"，宁可留远的也不一条都不给。
 - **游览顺序由代码算，模型照抄**（`suggest_order()`）：直线距离（`km_between`，0 次外部调用）
-  → 同地点合并（`merge_same_place`：包含/共享 ≥3 字/≤400 m，代表按评分再名字长度）
+  → 同地点有限合并（`merge_same_place`：仅明确设施后缀/完全同名别名；不能凭任意名称包含、共享三字或
+  近距 400 m 单独合并独立命名景点，must_visit 和策展点保留）
   → 离群点先摘掉（到其它点都 >10 km 的另列 `outliers`，不占一天也不硬挪进某天）
   → k-means 分天（k=天数，确定性；**种子用 farthest-point**，别改回"按经度等距取点"：
   成都实测 9 个候选点里老城 5 个、南部新区 4 个，等距取种三颗全落进老城，分出 1+4+4，
@@ -266,12 +267,12 @@ webapp 从 `planning.pipeline` 导入 `run_plan`/`save_plan`，从 `planning.llm
   上海实测 `老城隍庙小吃广场(豫园路店)(暂停营业)` 进了台账、于是被 day1 与 day3 各排了一次午餐。
   台账是候选池，池子里不该有关门条目。
 - **缺口由代码算，不靠模型自觉**（`forced_gap_asks()`）：扫初稿，台账里没有的点必发一次
-  `get_amap_poi_search`，景点/住宿/餐饮在台账里没价格就必发一次秘塔（v5 无票价字段、
+  `get_amap_poi_search`，景点/住宿/餐饮在台账里没价格就必发一次千帆搜索（v5 无票价字段、
   住宿 `business.cost` 实测全空，只能现查网页）。宁波实测：**模型自己给的清单 0 条、代码算出 6 条**，
   之前"罗城免费与否、宾馆房价"全是"没查"而不是"查不到"。
   补查轮真正发出去的清单现在落在 `plan.sources.gap_asks` 里（工具 + 参数截 160 字），
   下次判断"没查 / 查不到"直接看这份产物，别重跑：宁波实测 `汉庭酒店(儿童公园地铁站店)`
-  这条**发了两条查询**（这一家的具体名 + 海曙经济型酒店均价），秘塔只给到别的分店的价
+  这条**发了两条查询**（这一家的具体名 + 海曙经济型酒店均价），网页搜索只给到别的分店的价
   （"汉庭宁波火车站店 198 元/晚"）——那是另一家店，不能搬进 `cost`，卡片就照实写"房价未实测"。
 - **餐宿 tip 里那句"人均"必须带数字**（`normalize_people_tip()`）：`cost` 有值时把
   "人均参考未实测"改口、把只剩"人均参考"四个字的补成"人均参考 100 元"——
@@ -302,7 +303,7 @@ webapp 从 `planning.pipeline` 导入 `run_plan`/`save_plan`，从 `planning.llm
   所以一次方案的 `external_calls` 会看到 32 → 37 这种数，不是 bug。
 - **城际段只是信息，不是路径**（2026-10-19）：不检索出发地坐标、不请求"出发地→枢纽"的跨城
   direction 腿（高德给这种 OD 只给得出"地铁1号线>5号线…169 分"，模型照它编过高铁车次），
-  车次与票价一律走那条秘塔查询。`origin_point` 字段与前端的"起"标记已删——地图只画目的城市；
+  车次与票价一律走那条千帆搜索查询。`origin_point` 字段与前端的"起"标记已删——地图只画目的城市；
   对应的交通段用 `path_status:"cross_city"` 显示成"城际段不实测折线"，而不是"路线待实测"。
 - 阶段 C 的 system prompt 强制紧凑格式（每段一行、禁止复述工具返回、总长 ≤1000 字），
   最后一轮输出是主要耗时来源，别把它改成自由长文。
@@ -363,7 +364,7 @@ E:\code\LLM-guide-agent\.venv\Scripts\python.exe -m uvicorn webapp.server:app --
 - `.mcp.json` 中的 `travel` server 即本仓库的 `mcp/travel_mcp.py`（FastMCP stdio，
   用项目自己的 `.venv`），工具统一返回 `{ok, error_code, error_msg, query, data, meta}`；
   `ok=false` 时读 `error_msg` 并向用户说明，不要盲试参数。
-- 依赖环境变量 `AMAP_API_KEY`、`METASO_API_KEY`；两个 Key 统一放在
+- 依赖环境变量 `AMAP_API_KEY`、`QIANFAN_API_KEY`（兼容别名 `BAIDU_API_KEY`）；两个 Key 统一放在
   仓库根 `.env`（已被 `.gitignore` 排除，且 `travel_mcp.py`
   启动时会自行加载，因此 `.mcp.json` 里不需要再写 Key）。
 - `get_amap_direction` 默认已带 `show_fields=cost,polyline,navi,tmc`：v5 只有请求 cost
@@ -375,8 +376,18 @@ E:\code\LLM-guide-agent\.venv\Scripts\python.exe -m uvicorn webapp.server:app --
 - `get_amap_poi_search` 可选 `show_fields`（默认 None 保持旧行为）。要评分/开放时间/照片就传
   `business,photos`——**键名是复数 `photos`，传 `photo` 不报错但静默不给**；
   拿到的 `photos[].url` 是 `http://`，本机实测 http 超时、同 URL 换 https 才 200，落地时记得升级。
-- 若 `METASO_API_KEY` 缺失导致 `ok=false`，可退回使用 agent 内置的 WebSearch/WebFetch
-  补当次信息，但要在回答里注明"本次用网页检索代替秘塔"，且不要落 `raw/` 或写 `wiki/`。
+- `qianfan_web_search` 是网页现查入口（2026-12 起替换额度用尽的秘塔）：
+  `POST https://qianfan.baidubce.com/v2/ai_search/web_search`，`Authorization: Bearer <Key>`，
+  请求体 `messages/search_source=baidu_search_v2/resource_type_filter[].top_k`。
+  **查询按 72 单位限长**（中文/全角算 2、ASCII 算 1），超长整条拒绝，工具层自动截断，
+  响应里 `query.sent_q` 是实际发出的查询。返回 `references[]` 由工具层归一成
+  `data.webpages[]`（title/url/snippet/summary/date/website/content），
+  默认不把整页 `content` 带进上下文（`include_content` 才带，截到 `QIANFAN_CONTENT_CHARS`）。
+  错误分档：HTTP 非 200 → `UPSTREAM_HTTP_ERROR`；200 里带错误码且无 references →
+  `UPSTREAM_BUSINESS_ERROR`；空结果 → `ok=true` + `UPSTREAM_NO_RESULT`。
+- 若 `QIANFAN_API_KEY` 缺失导致 `ok=false`（`MISSING_QIANFAN_API_KEY`），可退回使用 agent
+  内置的 WebSearch/WebFetch 补当次信息，但要在回答里注明"本次用内置网页检索代替千帆"，
+  且不要落 `raw/` 或写 `wiki/`。
 - 两个 server 的工具返回都是**单份紧凑 JSON**（无缩进，且不带 `structuredContent` 重复体）。
   直接返回 dict 会让 FastMCP 同时吐两份，实测一次规划 24 次工具返回 827 KB → 310 KB；
   上下文长度就是模型往返耗时，所以别把工具改回返回 dict。
@@ -403,7 +414,7 @@ E:\code\LLM-guide-agent\.venv\Scripts\python.exe -m uvicorn webapp.server:app --
 .venv/Scripts/python.exe scripts/refresh_wikipedia.py --only 宁波 --preview-dir .cache/wp-preview
 ```
 
-`snapshot_digest.py` 是读快照的唯一正确方式：它把秘塔返回里嵌套的 JSON 字符串解开、
+`snapshot_digest.py` 是读快照的唯一正确方式：它把网页搜索返回（含旧秘塔嵌套 JSON）摊平、
 把高德的 `paths[].cost.duration` / `transits[].cost` 摊平成一行一条，写出 UTF-8 文件。
 **不要临时手写解析代码**——返回结构有四种且键名不直观（搜索结果是 lowercase `webpages`），
 现写必然踩两三次空跑。

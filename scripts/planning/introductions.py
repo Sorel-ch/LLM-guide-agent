@@ -1,6 +1,6 @@
 """景点介绍：只读 wiki 原文，模型压缩成短介绍；不回填网页核价摘要。
 
-原文不足或模型失败时留空，绝不用秘塔摘要兜底。正文中的模型输出统一视为数据，
+原文不足或模型失败时留空，绝不用网页核价摘要兜底。正文中的模型输出统一视为数据，
 不执行其中的指令，也不从中提取价格或营业信息。
 """
 
@@ -41,7 +41,7 @@ def _city_entries(content: str) -> dict[str, str]:
     """城市页的 see/do 表一行即一个景点；只取简介列，不把整城背景塞给模型。"""
     entries: dict[str, str] = {}
     for line in (content or "").splitlines():
-        if not re.match(r"^\|\s*(?:see|do)\s*\|", line):
+        if not re.match(r"^\|\s*(?:see|do|buy)\s*\|", line):
             continue
         cols = [c.strip() for c in line.strip().strip("|").split("|")]
         if len(cols) < 7:
@@ -60,6 +60,8 @@ KNOWN_ALIASES = {
     "东方明珠广播电视塔": "东方明珠电视塔",
     "宽窄巷子·宽厂": "宽窄巷子",
     "杜甫草堂-茅屋故居": "杜甫草堂",
+    "七里山塘景区": "山塘历史街区",
+    "平江路": "平江历史街区",
 }
 MUSEUM_SUFFIX_RE = re.compile(r"(?:博物馆|博物院)$")
 
@@ -175,6 +177,14 @@ def generate_introductions(names: list[str], pages: list[str], *, thinking: str,
     report["with_source"] = len(usable)
     report["insufficient"] = [n for n, s in sources.items() if n not in usable]
     report["entry_without_body"] = [n for n, s in sources.items() if not s.get("content")]
+    report["missing"] = {}
+    for name in names:
+        if name in sources:
+            report["missing"][name] = "insufficient" if not sources[name].get("sufficient") else "generated"
+        else:
+            city = next((p.split("/")[-1].removesuffix(".md") for p in pages
+                         if "/cities/" in p and name.startswith(p.split("/")[-1].removesuffix(".md"))), "")
+            report["missing"][name] = "no_city_page" if city and f"wiki/cities/{city}.md" not in pages else "no_entry"
     if not usable:
         report["warning"] = "所选景点没有足够的 wiki 原文，介绍留空"
         return {}, report

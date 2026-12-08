@@ -15,6 +15,11 @@ from .external import resolve_ref
 from .geo import (SAME_PLACE_MAX_KM, SIGHTS_MAX_PER_DAY, km_between, open_path,
                   path_km, same_place, _num)
 from .legs import leg_index, match_leg, split_leg_names
+from .requirements import requirements_snapshot
+
+# 时间线条目 source 的合法值。`metaso` 是旧产物/旧 prompt 的写法，读历史方案时照样认；
+# 新核价写 `web_search`，避免把数据源写死成某一家服务商。
+SOURCE_LABELS = ("wiki", "amap", "metaso", "web_search")
 
 ALL_DAY_RE = re.compile(r"00:00\s*[-–~]\s*24:00")
 
@@ -271,14 +276,13 @@ def day_sights(rows: list[dict]) -> int:
         name = str(r.get("name") or "")
         loc = r.get("location")
         p = {"lon": loc.get("lng"), "lat": loc.get("lat")} if loc else None
-        if any(same_place(name, k) or (p and kp and km_between(p, kp) <= SAME_PLACE_MAX_KM)
-               for k, kp in kept):
+        if any(same_place(name, k) for k, _kp in kept):
             continue
         kept.append((name, p))
     return len(kept)
 
 
-def weather_rows(ext: dict) -> tuple[list[dict], str]:
+def weather_rows(ext: dict, start: str | None = None, end: str | None = None) -> tuple[list[dict], str]:
     for _tool, _args, payload in ext["results"]:
         if not payload.get("ok"):
             continue
@@ -291,8 +295,33 @@ def weather_rows(ext: dict) -> tuple[list[dict], str]:
                               else f"{c.get('daypower')}-{c.get('nightpower')}") + "级"}
                     for c in fc.get("casts") or []]
             if rows:
-                return rows, f"高德天气预报，发布 {fc.get('reporttime')}，只对当场有效"
+                report_time = fc.get("reporttime")
+                covered = [r for r in rows if (not start or r["date"] >= start) and (not end or r["date"] <= end)]
+                dates = [r["date"] for r in rows]
+                ext["weather_reference"] = {"dates": dates, "reporttime": report_time}
+                if start and end and not covered:
+                    return [], f"预报范围为 {dates[0]} 至 {dates[-1]}，未覆盖行程 {start} 至 {end}"
+                if start and end and len(covered) < len(rows):
+                    return covered, f"高德天气发布 {report_time}；只覆盖行程中的 {len(covered)} 天，其余日期未覆盖"
+                return covered, f"高德天气预报，发布 {report_time}；按预报日期对应行程"
     return [], "未取得天气预报"
+
+
+def planning_budget_limits(needs: dict[str, Any], pois: dict[str, dict],
+                           selected: list[str], days: int) -> dict[str, Any]:
+    """只按已知费用预留；0 表示预算未知，不把未知住宿/返程当零元。"""
+    budget = int(needs.get("budget_yuan") or 0)
+    party = int(needs.get("party_size") or 1)
+    tickets = sum((_num(pois[n].get("ticket_price")) or 0) * party for n in selected)
+    nights = max(0, days - 1)
+    meals = max(0, days * 2)
+    remainder = max(0, budget - tickets) if budget else 0
+    meal_limit = remainder / max(1, meals * party) if budget else None
+    hotel_limit = remainder / max(1, nights) * 0.65 if budget and nights else None
+    return {"known_ticket_subtotal": tickets, "party_size": party,
+            "meal_per_person_limit": round(meal_limit, 2) if meal_limit is not None else None,
+            "hotel_per_night_limit": round(hotel_limit, 2) if hotel_limit is not None else None,
+            "unknown_reservations_required": nights > 0 or bool(needs.get("intercity"))}
 
 
 def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: list,
@@ -310,7 +339,6 @@ def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: lis
                             "failures": call_failures(ext)}}
     legs = leg_index(ext)
     claimed: set[tuple[str, str]] = set()   # 一条实测折线只能分给一段交通
-    forecast, weather_note = weather_rows(ext)
     extra_llm = 0
     expected = int(needs.get("days") or 0)
     flat = [s for g in groups for s in g["items"]]
@@ -341,10 +369,12 @@ def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: lis
                    "start_time": seg.get("start_time"), "end_time": seg.get("end_time"),
                    "transport": seg.get("transport"), "cost": cost,
                    "tip": seg.get("tip"), "photo": None, "path": None,
-                   "path_status": None,
+                   "path_status": seg.get("path_status"),
+                   "price_evidence": seg.get("price_evidence"),
+                   "requires_budget_check": bool(seg.get("requires_budget_check")),
                    "location": None, "rating": None, "open_time": None,
                    "verified": src in ("wiki", "amap"),
-                   "source": src if src in ("wiki", "amap", "metaso") else "none"}
+                   "source": src if src in SOURCE_LABELS else "none"}
             # 交通段不做 POI 台账回查：它的 name 是"甲→乙"，模糊匹配会命中终点，
             # 于是给一张交通卡片贴上终点的照片与开放时间。地理信息由 path 承担。
             if row["type"] == "transit":
@@ -376,7 +406,8 @@ def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: lis
             if row["type"] == "transit":
                 # 前端要分得开"这条没测到"和"城际段本来就不实测折线"，
                 # 否则用户看到的都是"路线待实测"，以为又是连线丢了。
-                row["path_status"] = ("measured" if leg else
+                row["path_status"] = (seg.get("path_status") or
+                                      "measured" if leg else
                                       "cross_city" if origin_token and origin_token in row["name"]
                                       else "missing")
             normalize_people_tip(row)
@@ -386,12 +417,19 @@ def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: lis
                          "timeline": items, "sights": day_sights(items),
                          **route_quality(items)})
 
+    # 天气按实际行程日期过滤：要等 out_days 落定才知道最后一天是哪天，
+    # 放在建 out_days 之前会读到未赋值变量。
+    forecast, weather_note = weather_rows(ext, date_used,
+                                          out_days[-1]["date"] if out_days else date_used)
     raw_plan = {
         "plan_id": plan_id,
         "question": question,
         "destination": needs.get("destination_city"),
         "origin": needs.get("origin"),
         "days_count": len(out_days),
+        "requested_days": int(needs.get("days") or len(out_days)),
+        "requirements": requirements_snapshot({**needs, "start_date": start}),
+        "quality_basis": "stored_requirements",
         "start_date": start,
         "end_date": out_days[-1]["date"],
         "budget_yuan": needs.get("budget_yuan") or 0,
@@ -401,12 +439,13 @@ def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: lis
         "sources": {"wiki_pages": pages, "external_calls": ext["external_count"],
                     "llm_calls": llm_calls + extra_llm, "seconds": round(seconds, 1),
                     "failures": call_failures(ext),
+                    "weather_reference": ext.get("weather_reference") or {},
                     # 裁掉的景点要留在产物里：前端与复盘都要能看出"模型写了 5 个、按每天 3 个的上限删了 2 个"，
                     # 而不是以为方案本来就只有 3 个。
                     "sight_trim": [{"day": d, "name": n} for d, n in trimmed]},
         "days": out_days,
         "degraded": False,
     }
-    # 新契约只扩展交付字段，旧 timeline/地图契约不变；历史文件不被回写。
     from .budget import enrich_plan
+    # 新契约只扩展交付字段，旧 timeline/地图契约不变；历史文件不被回写。
     return enrich_plan(raw_plan)

@@ -40,6 +40,7 @@ class TravelNeeds(InputModel):
     need_intercity_ticket: bool = False
     date: str = ""
     party_size: int = Field(default=1, ge=1, le=20)
+    core_food_preferences: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def derive_trip_shape(self) -> "TravelNeeds":
@@ -113,6 +114,8 @@ class BudgetSummary(OutputModel):
     unknown_item_ids: list[str] = Field(default_factory=list)
     target: int = Field(default=0, ge=0)
     over_budget: bool = False
+    requires_budget_check: bool = False
+    planning_budget: dict[str, Any] = Field(default_factory=dict)
 
 
 class ValidationIssue(OutputModel):
@@ -141,6 +144,8 @@ class TimelineItem(OutputModel):
     tip: str | None = None
     intro_source: str | None = None
     price_source: str | None = None
+    price_evidence: dict[str, Any] | None = None
+    requires_budget_check: bool = False
     photo: str | None = None
     path: list[list[float]] | None = None
     path_status: PathStatus | None = None
@@ -180,6 +185,10 @@ class PlanDocument(OutputModel):
     weather_forecast: list[dict[str, Any]] = Field(default_factory=list)
     weather_note: str | None = None
     quality: QualityReport | None = None
+    quality_basis: Literal["stored_requirements", "actual_plan_only"] = "actual_plan_only"
+    requirements: dict[str, Any] | None = None
+    requested_days: int | None = Field(default=None, ge=1, le=30)
+    requirement_coverage: dict[str, Any] = Field(default_factory=dict)
     sources: dict[str, Any] = Field(default_factory=dict)
     days: list[DayPlan] = Field(default_factory=list)
     degraded: bool = False
