@@ -103,6 +103,14 @@ webapp 从 `planning.pipeline` / `planning.llm` 导入，不再 import plan_agen
 - `requirement_coverage`：明确核心饮食偏好按真实最终餐饮名称匹配，未满足会产生 error。
 - `price_evidence`：核价查询、有限摘要、URL、价格口径和 `matched/no_price/no_successful_response/ambiguous`；
   关联项目价或歧义证据保留但不进已知总价。`requires_budget_check` 标记需预留的未知费用。
+  摘要统一放 `snippet` 键（≤240 字）；assemble 落盘前把命中路径的 `text` 归一成 `snippet`，
+  历史产物里两条键并存属旧 bug，读取时不回写。
+  归属判定（2026-12-13 千帆四城回放校准）：歧义只看价格前 24 字/后 12 字的服务词
+  （游船/套票/联票等）与紧邻"起"字，不再整页一票否决；命中歧义价不提前返回，
+  扫完相关页后 matched 优先于 ambiguous；"门票 免费"词条写法与实体绑定免费名单
+  （"甲、乙、丙:全免费"/"不花钱的几处:…"）可直接给 0；旅行社软文/跟团页与
+  设施主题页（游泳池月票等）的数字不当门票；多价汇总页不走整页兜底，只认实体紧邻价。
+  核价查询 `size=8`：千帆前 3 条常被软文占满，免费词条页常排在第 4 位开外。
 - `degraded`：不可解析或存在质量 error；此时是结构化降级草案，不宜原样执行。
 - 天气按实际行程日期过滤；不覆盖时 `weather_forecast=[]`，预报参考范围与说明仍保留。
 - `edit_candidates`：本次策展台账中可用于前端替换的真实候选，不是服务端白名单。

@@ -168,6 +168,74 @@ def test_price_evidence_and_budget_choice():
     assert chosen["lunch"] != "如院餐厅" and chosen["dinner"] != "如院餐厅"
 
 
+def test_qianfan_price_attribution():
+    """千帆四城实测回放的零网络夹具：价格归属与歧义判定。
+
+    全部来自 2026-12-08 千帆真实返回（.cache/plans 的 price_evidence 原文）：
+    整页"套餐/停车"不再一票否决、软文团费不当门票、免费名单绑定实体、
+    首条歧义不挡后面的干净页、设施价（游泳池月票）不当门票。
+    """
+    from planning.evidence import extract_price_evidence
+
+    def pages(q, *rows):
+        return [("qianfan_web_search", {"q": q},
+                 {"ok": True, "data": {"webpages": [dict(r) for r in rows]}})]
+
+    # 雷峰塔 40 元公示价：同页标题带"套餐"，旧逻辑整页否决 → 现在按价格上下文判 matched。
+    r = extract_price_evidence("雷峰塔景区", "attraction", pages("杭州 雷峰塔景区 门票 官方 价格",
+        {"title": "苏杭旅行社前十认证,真实出游行情与旺季套餐",
+         "snippet": "西湖主景区免大门票,灵隐飞来峰景区大门票45元/人(景区公示价),雷峰塔40元/人(景区公示价),拙政园旺季80元/人。"}))
+    assert r["match_status"] == "matched" and r["value"] == 40, r
+    # 熊猫基地：汇总页"门票5元起"是起步价不是票价（ambiguous），后面实测页 55 元优先。
+    r = extract_price_evidence("成都大熊猫繁育研究基地", "attraction", pages("成都 成都大熊猫繁育研究基地 门票 官方 价格",
+        {"title": "全国5大熊猫馆实测", "snippet": "成都基地200+只领先 重庆性价比最高 门票5元起"},
+        {"title": "2026实测5大场馆横评", "snippet": "成都大熊猫繁育研究基地200+只花花、和叶55元数量最多,可看幼崽"}))
+    assert r["match_status"] == "matched" and r["value"] == 55, r
+    # 宽窄巷子：90 元是青城山的（多价汇总页不整页兜底），"不花钱的几处"名单绑定免费。
+    r = extract_price_evidence("宽窄巷子景区", "attraction", pages("成都 宽窄巷子景区 门票 官方 价格",
+        {"title": "冬季成都2日游含宽窄巷子跟团游人均预算多少?",
+         "snippet": "最贵的三处:青城山90 元;都江堰80 元;三星堆72 元。不花钱的几处:锦里、宽窄巷子、春熙路。"}))
+    assert r["match_status"] == "matched" and r["value"] == 0, r
+    # 咸安坊：70 元是黄鹤楼的，"昙华林、黎黄陂路、咸安坊:全免费"并列名单每个都免费。
+    r = extract_price_evidence("咸安坊", "attraction", pages("武汉 咸安坊 门票 官方 价格",
+        {"title": "武汉冬天旅游避坑指南",
+         "snippet": "黄鹤楼:门票70元。古德寺:门票13元。昙华林、黎黄陂路、咸安坊:全免费,适合慢逛拍照。"}))
+    assert r["match_status"] == "matched" and r["value"] == 0, r
+    # 西湖：45 元是灵隐飞来峰的；"西湖景区大门票免费"直接绑定。
+    r = extract_price_evidence("杭州西湖风景名胜区", "attraction", pages("杭州 杭州西湖风景名胜区 门票 官方 价格",
+        {"title": "杭州西湖风景名胜区攻略",
+         "snippet": "西湖景区大门票免费(西湖风景名胜区公示),收费的是部分园中园。灵隐飞来峰45元/人,雷峰塔40元/人。"}))
+    assert r["match_status"] == "matched" and r["value"] == 0, r
+    # 七里山塘：前 3 条软文（"99元苏杭4日游"是团费引流价），第 4 条词条"门票 免费"要赢。
+    r = extract_price_evidence("七里山塘景区", "attraction", pages("苏州 七里山塘景区 门票 官方 价格",
+        {"title": "杭州本地导游夜游七里山塘", "snippet": "旅行社小团 门票含拙政园、寒山寺、七里山塘古镇联票 常以99元苏杭4日游引流 人均80–120元工本费"},
+        {"title": "七里山塘景区", "snippet": "七里山塘景区 交通 地铁2号线至山塘街站 门票 免费 开放时间 全天"}))
+    assert r["match_status"] == "matched" and r["value"] == 0, r
+    # 武汉大学：游泳池月票 200 元不是门票（设施主题页跳过），"不收门票"页给 0。
+    r = extract_price_evidence("武汉大学", "attraction", pages("武汉 武汉大学 门票 官方 价格",
+        {"title": "武汉大学竹园游泳池开放通知", "snippet": "武汉大学竹园游泳池实行有偿服务对外开放 票价 早场月票 本校学生200元/人/月"},
+        {"title": "武汉大学门票多少钱可以进去参观吗", "snippet": "武汉大学不收门票,网上和现场均为黄牛。武大官微是唯一官方预约平台。"}))
+    assert r["match_status"] == "matched" and r["value"] == 0, r
+    # 游船价仍是歧义：价格紧邻服务词，不能因为放宽整页否决就入账。
+    r = extract_price_evidence("山塘街", "attraction", pages("苏州 山塘街 门票",
+        {"title": "山塘街游船", "snippet": "山塘街游船门票45元"}))
+    assert r["match_status"] == "ambiguous" and r["value"] == 45, r
+    # 酒店红包 10 元不是房价。
+    r = extract_price_evidence("某青年旅舍", "hotel", pages("某青年旅舍 成都 每晚 房价",
+        {"title": "某青年旅舍", "snippet": "某青年旅舍 恭喜您获得 10 元红包 入住 1晚 退房"}))
+    assert r.get("value") is None or r["match_status"] == "ambiguous", r
+
+
+def test_evidence_snippet_key():
+    """证据落盘键归一：fact 的 text 必须映射成契约/前端读的 snippet。"""
+    from planning.assemble import _evidence_row
+    row = _evidence_row({"query": "q", "value": 40, "text": "雷峰塔40元/人", "match_status": "matched"})
+    assert row["snippet"] == "雷峰塔40元/人" and "text" not in row
+    keep = _evidence_row({"query": "q", "snippet": "已有摘要", "text": "别的"})
+    assert keep["snippet"] == "已有摘要"
+    assert _evidence_row(None) is None
+
+
 def entity_matches_public(name, text):
     from planning.evidence import entity_matches
     return entity_matches(name, text)
@@ -180,4 +248,6 @@ if __name__ == "__main__":
     test_party_size()
     test_extract_price()
     test_price_evidence_and_budget_choice()
-    print("5 组契约与审计测试通过")
+    test_qianfan_price_attribution()
+    test_evidence_snippet_key()
+    print("7 组契约与审计测试通过")

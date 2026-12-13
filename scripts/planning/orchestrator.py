@@ -87,14 +87,16 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
     for x in suggestion.get("insufficient_days", []):
         warnings.append(f"day{x['day']} 仅 {x['available']} 个真实景点，未达到每日 {x['minimum']} 个的目标")
     # 已选点才有核价必要：景点票价与酒店房价不能用 POI 人均消费推断。
+    # size=8：千帆前 3 条常被旅行社软文占满，百科/官网的"门票 免费"页排在第 4 位开外
+    # （七里山塘实测 size=3 全软文、size=8 第 4 条就是免费词条）；top_k 只改返回条数，不多花调用。
     pricing = []
     for name in list(dict.fromkeys(item["name"] for day in groups for item in day["items"]
                                    if item["type"] == "attraction")):
-        pricing.append(("qianfan_web_search", {"q": f"{needs['destination_city']} {name} 门票 官方 价格", "size": 3}))
+        pricing.append(("qianfan_web_search", {"q": f"{needs['destination_city']} {name} 门票 官方 价格", "size": 8}))
     for day in groups:
         for item in day["items"]:
             if item["type"] == "hotel":
-                pricing.append(("qianfan_web_search", {"q": f"{item['name']} {needs['destination_city']} 每晚 房价", "size": 3}))
+                pricing.append(("qianfan_web_search", {"q": f"{item['name']} {needs['destination_city']} 每晚 房价", "size": 8}))
     remaining = max(0, max_external - ext["external_count"]) if max_external else len(pricing)
     if pricing and remaining:
         results = run_calls(pricing[:remaining], quiet)

@@ -148,6 +148,19 @@ def call_failures(ext: dict) -> list[dict]:
             for tool, args, payload in ext["results"] if not payload.get("ok")]
 
 
+def _evidence_row(ev: dict | None) -> dict | None:
+    """price_evidence 落盘前归一成契约键：摘要统一放 snippet（≤240 字）。
+    fact 命中路径用 text、空证据路径用 snippet，两条路必须出同一种形状，
+    否则前端 `it.price_evidence.snippet` 对一半证据永远读到空。历史产物不回写。"""
+    if not isinstance(ev, dict):
+        return ev
+    out = dict(ev)
+    text = out.pop("text", None)
+    if text and not out.get("snippet"):
+        out["snippet"] = str(text)[:240]
+    return out
+
+
 def route_quality(rows: list[dict]) -> dict:
     """当天这一串点实走的直线距离，和它到最短开放路径的比值（折返比）。
     比值 >1.25 就写一句 route_note——它是验收指标，不做否决：纯按最短距离排会牺牲
@@ -370,7 +383,10 @@ def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: lis
                    "transport": seg.get("transport"), "cost": cost,
                    "tip": seg.get("tip"), "photo": None, "path": None,
                    "path_status": seg.get("path_status"),
-                   "price_evidence": seg.get("price_evidence"),
+                   # 证据键归一：extract_price_evidence 命中路径产出的 fact 用 text，
+                   # 契约与前端读的是 snippet——不映射的话所有"查到价但歧义/待核实"的
+                   # 证据文字都静默丢失（四城 15 条 ambiguous 证据在前端全空白）。
+                   "price_evidence": _evidence_row(seg.get("price_evidence")),
                    "requires_budget_check": bool(seg.get("requires_budget_check")),
                    "location": None, "rating": None, "open_time": None,
                    "verified": src in ("wiki", "amap"),
