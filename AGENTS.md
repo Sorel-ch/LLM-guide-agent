@@ -57,6 +57,10 @@ photo/location/path / 景点=x/x/x / 折返比`。逐条验收口径：
 `.claude/` 是当前未跟踪的本机代理/预览配置，默认不提交；如需入库，先单独审阅并纳入本文件文档地图。
 按既有约定**一批改动验收通过就单独提交**，不要把多批混进一个 commit；
 提交信息用中文、说清为什么（照 `git log` 的风格）。
+**双远端推送规则**：`origin` 推 `main`；`compass-nav` 只推 `llm-guide-agent` 分支，
+**不推、不覆盖它的 `main`**（该远端 main 是另一个项目 CompassNAV 的独立初始提交）。
+推送前先看 `git ls-remote --heads compass-nav` 确认分支存在且快进，
+不要强推覆盖远端任何分支。
 
 **额度与本机安全**：
 
