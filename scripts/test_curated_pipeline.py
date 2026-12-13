@@ -151,6 +151,68 @@ def test_orchestrator():
     assert plan["budget_summary"]["known_total"] > 0
 
 
+def test_rail_intercity_pricing():
+    """城际段 12306 实测：票价/车次/时刻入账，失败降级保留待核实；零网络（run_calls 替身）。"""
+    import planning.orchestrator as orch
+    from datetime import date, timedelta
+    travel = (date.today() + timedelta(days=2)).isoformat()
+    ext = {"pois": POIS, "adcode": "310100", "results": [], "legs": [], "external_count": 0}
+    saved = (orch.llm, orch.run_calls, orch.collect_wiki_sources)
+    rail_payload = {"ok": True, "data": {
+        "date": travel, "from": "杭州", "to": "上海", "train": "G7501",
+        "depart": "07:15", "arrive": "08:12", "duration": "00:57",
+        "from_station": "杭州东", "to_station": "上海虹桥",
+        "seat": "O", "seat_label": "二等座", "value": 73,
+        "prices": {"二等座": 73, "一等座": 117}, "train_count": 120,
+        "presale_note": "预售期内实测"}}
+    calls_seen = []
+
+    def fake_calls(calls, quiet):
+        calls_seen.extend(calls)
+        return [(t, a, rail_payload if t == "get_train_ticket" else {"ok": False, "data": {}})
+                for t, a in calls]
+
+    try:
+        orch.llm = lambda *a, **k: {"text": json.dumps({"selected": [{"candidate_id": "动漫馆"},
+            {"candidate_id": "老街"}]}), "seconds": 0.1}
+        orch.run_calls = fake_calls
+        orch.collect_wiki_sources = lambda *a, **k: {}
+        plan = run_curated_plan(needs={"destination_city": "上海", "origin_city": "杭州",
+                                      "days": 1, "intercity": True, "themes": ["动漫"],
+                                      "budget_yuan": 500}, question="测试", ext=ext, pages=[],
+                                start_date=travel, thinking="off", quiet=True,
+                                max_external=32, mark=lambda _: None)
+        legs = [i for i in plan["days"][0]["timeline"]
+                if i["type"] == "transit" and i.get("path_status") == "cross_city"]
+        assert legs, "缺城际段"
+        out = next(i for i in legs if i["name"] == "杭州→上海")
+        assert out["cost"] == 73 and out["price_source"] == "12306"
+        assert out["source"] == "rail_12306" and not out["requires_budget_check"]
+        # 排程后真实发到时刻必须保留（旧逻辑把 cross_city 一律抹成 null）。
+        assert out["start_time"] == "07:15" and out["end_time"] == "08:12"
+        assert "G7501" in out["transport"]
+        assert out["price_evidence"]["match_status"] == "matched"
+        assert out["price_evidence"]["snippet"] and "二等座" in out["price_evidence"]["snippet"]
+        # 返程也发了查询（同日往返），且预算按已知计。
+        assert any(t == "get_train_ticket" and a["from_city"] == "上海" for t, a in calls_seen)
+        assert "unknown_intercity_price" not in [i["code"] for i in plan["quality"]["issues"]]
+        # 失败降级：工具返回 ok=False 时保留待核实，不入账。
+        rail_payload["ok"] = False
+        rail_payload["error_code"] = "UPSTREAM_OUT_OF_PRESALE"
+        plan2 = run_curated_plan(needs={"destination_city": "上海", "origin_city": "杭州",
+                                       "days": 1, "intercity": True, "themes": ["动漫"],
+                                       "budget_yuan": 500}, question="测试",
+                                 ext={**ext, "results": [], "external_count": 0}, pages=[],
+                                 start_date=travel, thinking="off", quiet=True,
+                                 max_external=32, mark=lambda _: None)
+        out2 = next(i for i in plan2["days"][0]["timeline"] if i["name"] == "杭州→上海")
+        # model_dump(exclude_none=True)：cost=None 不落键，取 get 判缺省。
+        assert out2.get("cost") is None and out2["requires_budget_check"]
+        assert out2.get("start_time") is None
+    finally:
+        orch.llm, orch.run_calls, orch.collect_wiki_sources = saved
+
+
 def test_requirement_structure_and_preferences():
     points = {
         "西湖": poi("风景名胜", 120.14, 30.25),
@@ -244,4 +306,5 @@ if __name__ == "__main__":
     test_cross_city_matching()
     test_requirement_structure_and_preferences()
     test_introductions_and_schedule()
-    print("6 组策展与景点介绍测试通过")
+    test_rail_intercity_pricing()
+    print("7 组策展与景点介绍测试通过")

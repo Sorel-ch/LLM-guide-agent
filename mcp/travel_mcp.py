@@ -47,6 +47,22 @@ QIANFAN_TOP_K_MAX = 50
 QIANFAN_SUCCESS_CODES = (None, 0, "0", 200, "200")
 QIANFAN_RECENCY = ("week", "month", "semiyear", "year")
 
+# 12306 网页端接口（非官方开放 API，自用低频查询）：城际车次/时刻/席别票价唯一可靠来源。
+# 2026-12-13 实测：匿名可走通 init→query→queryTicketPrice 全链，四城 8 OD 串行 0 风控；
+# **Referer 必须带与查询匹配的 linktypeid/站点/日期参数**，否则换日期一律返回 HTML 错误页
+# （"网络可能存在问题"）——那不是风控，是参数校验，别误判成被封。
+# 查询路径会变（query/queryZ/queryG…），每次会话从 init 页 JS 读 CLeftTicketUrl，不许写死。
+RAIL_BASE = "https://kyfw.12306.cn"
+RAIL_TIMEOUT = float(os.getenv("RAIL_HTTP_TIMEOUT", "20"))
+RAIL_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+           "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+RAIL_PRESALE_DAYS = 15          # 实测 12-27（第15天）有数据、12-28 返回错误页
+RAIL_SEAT_LABELS = {"O": "二等座", "M": "一等座", "A9": "商务座", "P": "特等座",
+                    "A1": "硬座", "A2": "软座", "A3": "硬卧", "A4": "软卧",
+                    "A6": "高级软卧", "F": "动卧", "WZ": "无座"}
+# 站码表与查询路径进程内缓存（站码表 137KB，基本不变；路径每次会话核对一次即可）
+_RAIL_STATE: dict[str, Any] = {"stations": None, "path": None, "client_cookies": None}
+
 mcp = FastMCP(APP_NAME, log_level=LOG_LEVEL)
 
 
@@ -332,6 +348,179 @@ async def qianfan_web_search(
         return {**websearch_ok({"webpages": [], "request_id": body.get("request_id")}, query=query),
                 "error_code": "UPSTREAM_NO_RESULT"}
     return websearch_ok({"webpages": pages, "request_id": body.get("request_id")}, query=query)
+
+
+def rail_ok(data: Any, query: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {"ok": True, "error_code": None, "error_msg": None,
+            "query": query or {}, "data": data, "meta": {"source": "12306 web"}}
+
+
+def rail_fail(code: str, msg: str, query: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {"ok": False, "error_code": code, "error_msg": mask_secrets(msg),
+            "data": None, "query": query or {}, "meta": {"source": "12306 web"}}
+
+
+def _rail_station_code(client: httpx.Client, name: str) -> tuple[str, str] | None:
+    """站名→(电报码, 官方站名)。城市名有城市级码（杭州=HZH），具体车站优先精确命中。
+    站码表 station_name.js 匿名可拉、进程内缓存；格式 @bjb|北京北|VAP|beijingbei|bjb|0。"""
+    if _RAIL_STATE["stations"] is None:
+        resp = client.get(f"{RAIL_BASE}/otn/resources/js/framework/station_name.js")
+        resp.raise_for_status()
+        table: dict[str, tuple[str, str]] = {}
+        for row in resp.text.split("@"):
+            parts = row.split("|")
+            if len(parts) >= 3 and parts[1] and re.fullmatch(r"[A-Z]+", parts[2]):
+                table.setdefault(parts[1], (parts[2], parts[1]))
+        _RAIL_STATE["stations"] = table
+    table = _RAIL_STATE["stations"]
+    for key in (name, name.rstrip("站"), name + "站"):
+        if key in table:
+            return table[key]
+    # "杭州东"没建索引时兜底前缀唯一命中；多候选不猜（"苏州"命中苏州/苏州北/苏州园区…时城市码已优先）。
+    hits = [(code, official) for station, (code, official) in table.items() if station.startswith(name)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _rail_query_path(client: httpx.Client) -> str:
+    """init 页拿 Cookie，并从 JS 读当前查询路径（query/queryZ/queryG…会变）。"""
+    resp = client.get(f"{RAIL_BASE}/otn/leftTicket/init")
+    resp.raise_for_status()
+    m = re.search(r"var CLeftTicketUrl = '([^']+)'", resp.text)
+    _RAIL_STATE["path"] = m.group(1) if m else "leftTicket/query"
+    return _RAIL_STATE["path"]
+
+
+def _rail_referer(from_name: str, from_code: str, to_name: str, to_code: str, date: str) -> str:
+    from urllib.parse import quote
+    return (f"{RAIL_BASE}/otn/leftTicket/init?linktypeid=dc"
+            f"&fs={quote(from_name)},{from_code}&ts={quote(to_name)},{to_code}"
+            f"&date={date}&flag=N,N,Y")
+
+
+def _rail_price_value(raw: Any) -> int | None:
+    """票价字段是 '¥133.0' 字符串；空数组/'*'/'--' 表示无该席别。"""
+    if not isinstance(raw, str):
+        return None
+    m = re.search(r"(\d+(?:\.\d+)?)", raw)
+    return int(float(m.group(1))) if m else None
+
+
+@travel_tool
+def get_train_ticket(
+    from_city: str,
+    to_city: str,
+    date: str,
+    seat: str = "O",
+    depart_after: str | None = None,
+) -> dict[str, Any]:
+    """12306 城际火车票查询：车次、发到时刻与席别票价（网页端接口，非官方开放 API）。
+
+    自用低频查询（一次规划 2 条 OD），不做购票/抢票/批量补数。
+    行程日期超出预售期（15 天）时返回 UPSTREAM_OUT_OF_PRESALE，调用方应降级网页搜索。
+
+    Args:
+        from_city: 出发城市或车站名，例如 "杭州" 或 "杭州东"。城市名用城市级电报码，覆盖全城车站。
+        to_city: 到达城市或车站名。
+        date: 乘车日期 YYYY-MM-DD，须在预售期内（今天起 15 天）。
+        seat: 席别代码，O=二等座（默认）、M=一等座、A9=商务座、A1=硬座、A3=硬卧、A4=软卧。
+        depart_after: 最早发车时刻 HH:MM；返程用它选"当天活动结束+赴站缓冲"之后的班次，
+            否则默认挑早班车，挂在晚饭后是时间旅行。
+    """
+    from datetime import date as _date, timedelta
+    query = {"from_city": from_city, "to_city": to_city, "date": date, "seat": seat,
+             "depart_after": depart_after}
+    if seat not in RAIL_SEAT_LABELS:
+        return rail_fail("INVALID_ARGUMENT", f"seat 只能是 {'/'.join(RAIL_SEAT_LABELS)}。", query)
+    try:
+        travel_date = _date.fromisoformat(date)
+    except ValueError:
+        return rail_fail("INVALID_ARGUMENT", "date 须为 YYYY-MM-DD。", query)
+    today = _date.today()
+    if travel_date < today:
+        return rail_fail("INVALID_ARGUMENT", "乘车日期不能早于今天。", query)
+    if travel_date > today + timedelta(days=RAIL_PRESALE_DAYS - 1):
+        return rail_fail("UPSTREAM_OUT_OF_PRESALE",
+                         f"{date} 超出预售期（{RAIL_PRESALE_DAYS} 天），无当日车次与票价。", query)
+    try:
+        with httpx.Client(timeout=RAIL_TIMEOUT, follow_redirects=True,
+                          headers={"User-Agent": RAIL_UA}) as client:
+            path = _rail_query_path(client)
+            src = _rail_station_code(client, from_city)
+            dst = _rail_station_code(client, to_city)
+            if not src or not dst:
+                missing = from_city if not src else to_city
+                return rail_fail("STATION_NOT_FOUND", f"站名没有唯一电报码：{missing}", query)
+            from_code, from_name = src
+            to_code, to_name = dst
+            referer = _rail_referer(from_name, from_code, to_name, to_code, date)
+            resp = client.get(f"{RAIL_BASE}/otn/{path}",
+                              params={"leftTicketDTO.train_date": date,
+                                      "leftTicketDTO.from_station": from_code,
+                                      "leftTicketDTO.to_station": to_code,
+                                      "purpose_codes": "ADULT"},
+                              headers={"Referer": referer})
+            if "json" not in resp.headers.get("content-type", ""):
+                # HTML 错误页多为 Referer/路径不匹配，重试一次（重读路径）再判失败。
+                path = _rail_query_path(client)
+                resp = client.get(f"{RAIL_BASE}/otn/{path}",
+                                  params={"leftTicketDTO.train_date": date,
+                                          "leftTicketDTO.from_station": from_code,
+                                          "leftTicketDTO.to_station": to_code,
+                                          "purpose_codes": "ADULT"},
+                                  headers={"Referer": referer})
+                if "json" not in resp.headers.get("content-type", ""):
+                    return rail_fail("UPSTREAM_BLOCKED",
+                                     "12306 返回非 JSON（错误页/风控），本次查询失败。", query)
+            body = resp.json()
+            rows = (body.get("data") or {}).get("result") or []
+            trains = []
+            for row in rows:
+                f = row.split("|")
+                if len(f) < 36 or not f[3].startswith(("G", "D", "C", "Z", "T", "K")):
+                    continue
+                trains.append({"train_no": f[2], "code": f[3],
+                               "from_station": (body.get("data") or {}).get("map", {}).get(f[6], f[6]),
+                               "to_station": (body.get("data") or {}).get("map", {}).get(f[7], f[7]),
+                               "depart": f[8], "arrive": f[9], "duration": f[10],
+                               "from_station_no": f[16], "to_station_no": f[17], "seat_types": f[35]})
+            if not trains:
+                return {**rail_ok({"trains": [], "date": date}, query),
+                        "error_code": "UPSTREAM_NO_RESULT"}
+            # 白天首班动车/高铁优先（行程首段 07:00-10:00 出发最常用），否则取最早一班。
+            fast = [t for t in trains if t["code"].startswith(("G", "D", "C"))] or trains
+            fast.sort(key=lambda t: t["depart"])
+            if depart_after and re.fullmatch(r"\d{1,2}:\d{2}", depart_after):
+                later = [t for t in fast if t["depart"] >= depart_after]
+                pick = later[0] if later else fast[-1]   # 没有更晚班次就取当天末班，tip 会提示
+            else:
+                pick = next((t for t in fast if "07:00" <= t["depart"] <= "10:00"), fast[0])
+            resp2 = client.get(f"{RAIL_BASE}/otn/leftTicket/queryTicketPrice",
+                               params={"train_no": pick["train_no"],
+                                       "from_station_no": pick["from_station_no"],
+                                       "to_station_no": pick["to_station_no"],
+                                       "seat_types": pick["seat_types"],
+                                       "train_date": date},
+                               headers={"Referer": referer})
+            prices: dict[str, int] = {}
+            if "json" in resp2.headers.get("content-type", ""):
+                data2 = resp2.json().get("data") or {}
+                prices = {k: v for k, v in ((k, _rail_price_value(data2.get(k)))
+                                            for k in RAIL_SEAT_LABELS) if v is not None}
+            value = prices.get(seat)
+            return rail_ok({
+                "date": date, "from": from_name, "to": to_name,
+                "train": pick["code"], "depart": pick["depart"], "arrive": pick["arrive"],
+                "duration": pick["duration"],
+                "from_station": pick["from_station"], "to_station": pick["to_station"],
+                "seat": seat, "seat_label": RAIL_SEAT_LABELS[seat], "value": value,
+                "prices": {RAIL_SEAT_LABELS[k]: v for k, v in prices.items()},
+                "train_count": len(trains),
+                "alternatives": [{"code": t["code"], "depart": t["depart"], "arrive": t["arrive"]}
+                                 for t in fast[:5] if t["code"] != pick["code"]],
+                "presale_note": f"预售期内实测（{today.isoformat()} 查询）",
+            }, query)
+    except httpx.HTTPError as exc:
+        return rail_fail("UPSTREAM_HTTP_ERROR", f"请求 12306 失败: {exc}", query)
 
 
 @travel_tool

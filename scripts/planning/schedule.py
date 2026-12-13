@@ -56,6 +56,12 @@ def fill_transit(groups: list[dict[str, Any]], legs: list[dict[str, Any]],
         expanded = []
         previous = None
         for item in day["items"]:
+            # 城际段不是本地地点：拿它当"上一站"会拼出"杭州→上海→老街"这种粘连腿
+            # （四城实测），本地首段永远测不到。到达枢纽→首站的接驳由模型/建议顺序负责。
+            if item["type"] == "transit" and item.get("path_status") == "cross_city":
+                expanded.append(item)
+                previous = None
+                continue
             if previous and item["type"] != "transit" and previous["type"] != "hotel":
                 name = f"{previous['name']}→{item['name']}"
                 leg = next((l for l in legs if l["a"] == previous["name"] and l["b"] == item["name"]), None)
@@ -76,13 +82,32 @@ def fill_transit(groups: list[dict[str, Any]], legs: list[dict[str, Any]],
 
 
 def schedule_day(day: dict[str, Any], legs: list[dict[str, Any]], start: int = 540) -> None:
+    # 首日有实测城际到达时刻时，本地行程从"到达 + 30 分钟出站接驳"起排：
+    # 09:18 到站却 09:00 进留园是时间旅行（12306 接入后实测出现）。
+    arrive_leg = next((i for i in day["items"]
+                       if i["type"] == "transit" and i.get("path_status") == "cross_city"
+                       and i.get("end_time")), None)
+    if arrive_leg and day["items"] and day["items"][0] is arrive_leg:
+        h, _, m = str(arrive_leg["end_time"]).partition(":")
+        if h.isdigit() and m.isdigit():
+            start = max(start, int(h) * 60 + int(m) + 30)
     clock = start
     lunch_done = False
     for item in day["items"]:
         if item.get("path_status") == "cross_city":
-            item["start_time"] = None
-            item["end_time"] = None
-            item["transport"] = item.get("transport") or "城际交通，班次、时刻与票价待核实"
+            # 12306 实测过的城际段带真实发到时刻（transport 里有车次），保留不抹；
+            # 只有仍是占位文案的才清空时间——那是"班次待核实"的诚实表达。
+            if not item.get("start_time"):
+                item["end_time"] = None
+                item["transport"] = item.get("transport") or "城际交通，班次、时刻与票价待核实"
+            elif item is not day["items"][0]:
+                # 返程：查询时已按"末站结束+60分钟赴站"选班次（depart_after），时刻真实可执行。
+                # 极端情况（当天末班早于活动结束）才提示改选；正常班次原样保留。
+                last_end = clock
+                h, _, m = str(item.get("start_time") or "").partition(":")
+                if h.isdigit() and m.isdigit() and int(h) * 60 + int(m) < last_end:
+                    item["tip"] = ((item.get("tip") or "") +
+                                   "当天末班早于行程结束，请压缩末日行程或改次日返程").strip()
             continue
         if item["type"] == "transit":
             leg = next((l for l in legs if l["a"] + "→" + l["b"] == item["name"]), None)

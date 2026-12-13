@@ -18,8 +18,8 @@ from .legs import leg_index, match_leg, split_leg_names
 from .requirements import requirements_snapshot
 
 # 时间线条目 source 的合法值。`metaso` 是旧产物/旧 prompt 的写法，读历史方案时照样认；
-# 新核价写 `web_search`，避免把数据源写死成某一家服务商。
-SOURCE_LABELS = ("wiki", "amap", "metaso", "web_search")
+# 新核价写 `web_search`，避免把数据源写死成某一家服务商；`rail_12306` 是城际车次/票价实测。
+SOURCE_LABELS = ("wiki", "amap", "metaso", "web_search", "rail_12306")
 
 ALL_DAY_RE = re.compile(r"00:00\s*[-–~]\s*24:00")
 
@@ -387,6 +387,7 @@ def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: lis
                    # 契约与前端读的是 snippet——不映射的话所有"查到价但歧义/待核实"的
                    # 证据文字都静默丢失（四城 15 条 ambiguous 证据在前端全空白）。
                    "price_evidence": _evidence_row(seg.get("price_evidence")),
+                   "price_source": seg.get("price_source"),
                    "requires_budget_check": bool(seg.get("requires_budget_check")),
                    "location": None, "rating": None, "open_time": None,
                    "verified": src in ("wiki", "amap"),

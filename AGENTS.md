@@ -385,6 +385,17 @@ E:\code\LLM-guide-agent\.venv\Scripts\python.exe -m uvicorn webapp.server:app --
   默认不把整页 `content` 带进上下文（`include_content` 才带，截到 `QIANFAN_CONTENT_CHARS`）。
   错误分档：HTTP 非 200 → `UPSTREAM_HTTP_ERROR`；200 里带错误码且无 references →
   `UPSTREAM_BUSINESS_ERROR`；空结果 → `ok=true` + `UPSTREAM_NO_RESULT`。
+- `get_train_ticket` 是城际车次/时刻/席别票价入口（2026-12-13 起）：12306 网页端接口
+  （init→leftTicket/query→queryTicketPrice），**非官方开放 API，自用低频，不做购票/抢票/批量补数**。
+  实测结论：匿名可走通；四城 8 OD 串行 17 请求 2.8s 零风控；**Referer 必须带与查询匹配的
+  `linktypeid=dc&fs=站名,码&ts=站名,码&date=日期`**，否则换日期一律返回 HTML 错误页
+  （"网络可能存在问题"）——那是参数校验不是风控，别误判成被封；查询路径会变
+  （query/queryZ/queryG…），每次从 init 页 JS 读 `CLeftTicketUrl`，不许写死。
+  城市名有城市级电报码（杭州=HZH、苏州=SZH），站码表进程内缓存。预售期 15 天，
+  超期返回 `UPSTREAM_OUT_OF_PRESALE`，调用方降级网页搜索。座席代码 O=二等座、M=一等座、A9=商务座，
+  值是 `¥133.0` 字符串要清洗。返程传 `depart_after`（末站结束+60分钟赴站）选班次，
+  否则默认早班车挂在晚饭后是时间旅行。网页搜索对"X到Y 高铁 二等座 票价"基本只回
+  巴士新闻与票价政策（四城 8 条城际段 0 可靠取价），这条工具是城际定价主来源。
 - 若 `QIANFAN_API_KEY` 缺失导致 `ok=false`（`MISSING_QIANFAN_API_KEY`），可退回使用 agent
   内置的 WebSearch/WebFetch 补当次信息，但要在回答里注明"本次用内置网页检索代替千帆"，
   且不要落 `raw/` 或写 `wiki/`。

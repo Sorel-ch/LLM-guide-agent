@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import datetime, timedelta
 from typing import Any
 
 from .assemble import build_plan_json, extract_json, planning_budget_limits
 from .evidence import extract_intercity_evidence, extract_price_evidence
 from .experts import (CURATOR_PROMPT, curator_view, deterministic_day_items,
                       hospitality_for_day, parse_curation, preference_coverage, repair_day_hospitality)
-from .external import POI_SHOW_FIELDS, collect_pois
+from .external import POI_SHOW_FIELDS, collect_pois, resolve_ref
 from .geo import km_between
 from .legs import leg_index
 from .llm import llm
@@ -125,6 +126,89 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
                     item["cost"] = fact["value"]
                     item["price_source"] = "qianfan"
                     item["requires_budget_check"] = False
+    # 城际段实测：12306 网页端接口给车次/发到时刻/席别票价（2026-12-13 起）。
+    # 网页搜索对"X到Y 高铁 二等座"基本只回巴士新闻与票价政策，四城 8 条城际段 0 可靠取价；
+    # 12306 一次链路同时补上车次、时刻与价格。走独立额度（同补腿），失败降级保留网页证据。
+    rail_calls = []
+    rail_items = []
+    for day in groups:
+        day_date = (datetime.strptime(start_date, "%Y-%m-%d")
+                    + timedelta(days=day["day"] - 1)).strftime("%Y-%m-%d")
+        rebuilt = []
+        for item in day["items"]:
+            if item["type"] == "transit" and item.get("path_status") == "cross_city" and "→" in item["name"]:
+                parts = item["name"].split("→")
+                # 粘连名（"杭州→苏州→留园"）：城际只覆盖前两段，余下是本地首段，
+                # 拆成独立条目交给补腿——否则本地段挂着 cross_city 永远测不到、价也入不了账。
+                # 不能边遍历边 insert：新条目会被同一轮 for 再处理一次。
+                if len(parts) > 2:
+                    item["name"] = "→".join(parts[:2])
+                    rebuilt.append(item)
+                    local_name = "→".join(parts[1:])
+                    if resolve_ref(parts[1], ext["pois"]) and resolve_ref(parts[-1], ext["pois"]):
+                        rebuilt.append({"name": local_name, "type": "transit",
+                                        "start_time": None, "end_time": None,
+                                        "transport": "", "cost": None, "tip": "",
+                                        "source": "none", "path_status": "missing"})
+                    left, right = parts[0], parts[1]
+                    rail_calls.append(("get_train_ticket",
+                                       {"from_city": left, "to_city": right, "date": day_date}))
+                    rail_items.append(item)
+                    continue
+                left, right = item["name"].split("→", 1)
+                args = {"from_city": left, "to_city": right, "date": day_date}
+                if item is not day["items"][0]:
+                    # 返程：当天最后一个非交通条目的结束时刻 + 60 分钟赴站缓冲之后发车。
+                    # 草稿时间是排程初值：晚餐被排程钳到 17:00 起（schedule_day 同口径），
+                    # 这里不钳的话返程会按草稿 15:30 选班次，真实晚饭 18:25 结束就赶不上了。
+                    ends = []
+                    dinner_seen = False
+                    for x in day["items"]:
+                        if x["type"] == "transit" or not x.get("end_time"):
+                            continue
+                        h, _, m = str(x["end_time"]).partition(":")
+                        if not (h.isdigit() and m.isdigit()):
+                            continue
+                        t = int(h) * 60 + int(m)
+                        if x["type"] == "meal":
+                            t = max(t, (18 * 60 if dinner_seen else 12 * 60 + 30))
+                            dinner_seen = True
+                        ends.append(t)
+                    if ends:
+                        buf = max(ends) + 60
+                        args["depart_after"] = f"{buf // 60:02d}:{buf % 60:02d}"
+                rail_calls.append(("get_train_ticket", args))
+                rail_items.append(item)
+            rebuilt.append(item)
+        day["items"] = rebuilt
+    if rail_calls:
+        rail_results = run_calls(rail_calls, quiet)
+        ext["results"] += rail_results
+        ext["external_count"] += len(rail_results)
+        ext["gap_asks"] = (ext.get("gap_asks") or []) + [{"tool": t, "args": a} for t, a in rail_calls]
+        for item, (_t, _a, payload) in zip(rail_items, rail_results):
+            data = payload.get("data") or {}
+            if not payload.get("ok") or data.get("value") is None:
+                continue    # 超预售期/风控/无车次：保留原有网页证据与待核实状态
+            item["cost"] = data["value"]
+            item["start_time"] = data.get("depart")
+            item["end_time"] = data.get("arrive")
+            item["transport"] = (f"{data['train']} {data.get('from_station','')}→{data.get('to_station','')} "
+                                 f"{data.get('depart')}–{data.get('arrive')}（{data.get('duration')}）"
+                                 f" {data.get('seat_label','二等座')}")
+            item["source"] = "rail_12306"
+            item["price_source"] = "12306"
+            item["requires_budget_check"] = False
+            item["price_evidence"] = {
+                "query": f"12306 {data.get('from')}→{data.get('to')} {data.get('date')}",
+                "title": f"{data['train']} {data.get('depart')}–{data.get('arrive')}",
+                "snippet": (f"{data.get('presale_note','')}；{data.get('seat_label')} {data['value']} 元，"
+                            f"全部席别 {json.dumps(data.get('prices') or {}, ensure_ascii=False)}；"
+                            f"当日同向车次 {data.get('train_count')} 班"),
+                "scope": "person", "value": data["value"], "match_status": "matched",
+                "url": "https://kyfw.12306.cn/otn/leftTicket/init",
+                "date": data.get("date"),
+            }
     topup, truncated_legs = adjacent_leg_requests(groups, ext["pois"], ext.get("adcode"), needs["destination_city"])
     if topup:
         results = run_calls(topup, quiet)
