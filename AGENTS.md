@@ -49,6 +49,8 @@ photo/location/path / 景点=x/x/x / 折返比`。逐条验收口径：
   `degraded=false` 只表示结构可解析，不表示时间、餐宿与费用语义都正确。
 - `external_calls` 大于 `max_external`（web 入口 32）是正常的：终稿补腿走独立额度。
 - `detour_ratio > 1.25` 会写 `route_note`，它是指标不是否决门。
+- 城际题另看 `sources.rail.outbound/return`（选班依据：候选、接驳分钟数、可开始游览时刻、余量），
+  以及到站/赴站两条接驳段是否 `measured`；`return_transfer_tight`、`intercity_schedule_unverified` 是新增提示码。
 - 前端改动要起服务在浏览器里真走一遍：澄清 → 规划 → 方案页 → 编辑 → 保存修订 → 导出 → 历史页。
   改完静态资源 bump `index.html` 里 `style.css`/`app.js` 的 `?v=`，否则浏览器继续吃缓存。
 
@@ -171,7 +173,8 @@ A 澄清/B1 wiki/B2 共享取数保持不变，随后只让 LLM 从真实候选 
 `runtime`（.env/MCP 导入）、`llm`（模型调用+澄清）、`wikilib`（B1）、
 `external`+`tools`（B2 取数与执行）、`geo`（距离/分天/开放路径）、
 `context`（台账与【建议顺序】装配）、`orchestrator`（curated 编排）、
-`introductions`（wiki 景点介绍）、`legs`（折线回查/补腿）、`assemble`（final_plan 适配）、
+`introductions`（wiki 景点介绍）、`legs`（折线回查/补腿）、`rail`（12306 去返程选班）、
+`schedule`（相邻腿/交通段/逐日排程）、`assemble`（final_plan 适配）、
 `legacy/`（旧 C/D/E 对照）。
 webapp 从 `planning.pipeline` 导入 `run_plan`/`save_plan`，从 `planning.llm` 导入
 `clarify`/`NEEDS_DEFAULTS`，不再 import plan_agent。
@@ -184,6 +187,29 @@ webapp 从 `planning.pipeline` 导入 `run_plan`/`save_plan`，从 `planning.llm
 `known_total` 按人数放大成全程总费用——门票/餐饮/市内/城际交通乘人数、住宿按间不乘；
 `target` 是全程总预算，`over_budget` 拿总费用比；`budget_summary.scope="party"` + `party_size` 透出，
 前端预算卡标"N 人合计"。旧产物无 party_size 按 1 人。
+
+**城际排程（2026-12-19 起，`rail.py`）**：城际题的首日与返程由 12306 的真实车次时刻驱动，
+不再是固定值。城际取数（候选、车站检索、定价）走独立额度，与补腿一样不计进 `max_external`。
+- **去程**：先拿城市级候选（`options_only`，不查价），把到站换算成台账坐标（台账没有的补火车站类
+  检索 `types=150200`，只收车站本体，市区站优先），实测"到站 → 离它最近的已选景点"的接驳，
+  按"最早能开始游览"挑车次（并列取晚发车的）。首日换成离到站最近的那一片，以该景点为路径起点。
+  只在实测过接驳的几个到站之间比（`RAIL_HUB_CANDIDATES=3`），一班都没测到才按 `HUB_FALLBACK_MIN=30` 估。
+- **返程**：末日先按实测腿预排一遍，拿"最后一项的真实结束时刻"再查候选，实测"末站 → 上车站"；
+  发车不早于"结束 + 赴站实测 + `RAIL_BOARD_BUFFER_MIN=30`"才算赶得上。一班都赶不上时取余量最大的
+  并标 `feasible=false`，审计记 `return_transfer_tight`（余量 <30 分钟 warning、发车早于抵达 error）。
+- **车站接驳是时间线里的普通交通段**（带实测折线）：到站行之后、首条本地条目之前，以及返程行之前。
+  首日本地行程从"实测到达 + 接驳实测"起排，`DAY_START_MIN=09:00` 从此只是下限。
+- **到达日预裁**：11:30–14:00 到先吃饭，14:00 后不排午餐，20:00 后连晚餐也不排；景点须 18:00 前
+  游完（必去点保留），排不下的挪到有空位且 `BALANCE_MAX_KM` 内的其他日，否则进 `spare`。
+- **选班依据落 `sources.rail.{outbound,return}`**：候选、接驳分钟数、可开始游览时刻、
+  `kept/dropped/moved/spare`、`feasible/slack`。判断"为什么选这班"看它，不靠重跑。
+  没排上班次的城际行记 `intercity_schedule_unverified`——只在带 `sources.rail` 的 curated 方案上要求，
+  legacy 的城际段只是信息条。
+- **实测**（2026-12-19 杭州→苏州两日，`degraded=false`，2 次 LLM、64 次外部调用、17.1 s）：
+  去程选 G1866 07:27–09:02 到苏州北，接驳 54 分钟，09:56 开始游览；C3062 08:02 就到苏州南，
+  但接驳要 137 分钟，G7372 10:03 到苏州站、接驳 34 分钟，都排在其后。返程末日 18:00 结束、
+  赴站 41 分钟，选 19:47 的 G8301。
+- **已知边界**：接驳腿从到站时刻起算（高德方案从车站 POI 起步），下车出站的几分钟没有另加。
 修订写 `.cache/revisions/<plan_id>/<n>.json` 与 `latest.json`；过期 `base_revision` 必须 409，
 详情默认读最新修订，`/revisions/0` 永远保留原方案。替换候选项由前端从 `edit_candidates` 提供；
 **后端目前只校验候选结构，没有校验其确属该快照**（自用本机，列入 `docs/refactor-v2.md` 长期待办）。
@@ -397,8 +423,17 @@ E:\code\LLM-guide-agent\.venv\Scripts\python.exe -m uvicorn webapp.server:app --
   （query/queryZ/queryG…），每次从 init 页 JS 读 `CLeftTicketUrl`，不许写死。
   城市名有城市级电报码（杭州=HZH、苏州=SZH），站码表进程内缓存。预售期 15 天，
   超期返回 `UPSTREAM_OUT_OF_PRESALE`，调用方降级网页搜索。座席代码 O=二等座、M=一等座、A9=商务座，
-  值是 `¥133.0` 字符串要清洗。返程传 `depart_after`（末站结束+60分钟赴站）选班次，
-  否则默认早班车挂在晚饭后是时间旅行。网页搜索对"X到Y 高铁 二等座 票价"基本只回
+  值是 `¥133.0` 字符串要清洗。
+  **城市级查询会列出全地级市范围的车站**（2026-12-19 实测杭州→苏州 158 行）：同一班车按乘车区间
+  拆成多行，行内 f[6]/f[7] 是本段的上/下车站，f[4]/f[5] 才是列车始发/终到。按发车先后挑首班
+  会挑到 G3272——07:05 发、09:18 到**常熟**（离苏州老城几十公里），上一轮验收把它当成了"去苏州"。
+  所以默认班次只在"站名以到达城市名开头"的行里挑；`data.options` 按"上车站→下车站"各留 4 班、
+  上限 24，到哪个站离景点近由规划端按坐标挑。
+  规划端先 `options_only=true` 拿候选（不查价），挑好后用 `from_city`/`to_city` 传**具体车站** +
+  `train` 再查一次拿价，只取"这个上车站 → 这个下车站"那一行（实测杭州东→苏州 查 G7372：
+  到苏州园区 09:50 是 ¥124，到苏州站 10:03 是 ¥128）。`depart_after` 取它之后最早的班次，
+  没有更晚的返回当天末班，来不来得及由调用方按时刻判断。
+  网页搜索对"X到Y 高铁 二等座 票价"基本只回
   巴士新闻与票价政策（四城 8 条城际段 0 可靠取价），这条工具是城际定价主来源。
 - 若 `QIANFAN_API_KEY` 缺失导致 `ok=false`（`MISSING_QIANFAN_API_KEY`），可退回使用 agent
   内置的 WebSearch/WebFetch 补当次信息，但要在回答里注明"本次用内置网页检索代替千帆"，

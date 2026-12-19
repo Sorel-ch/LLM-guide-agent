@@ -52,6 +52,7 @@ def issue(code: str, message: str, *, day: int | None = None,
 
 
 def audit_plan(raw: dict[str, Any]) -> dict[str, Any]:
+    from .schedule import RAIL_BOARD_BUFFER_MIN, hhmm
     plan = adapt_legacy_plan(raw)
     issues: list[ValidationIssue] = []
     seen: dict[str, int] = {}
@@ -60,6 +61,8 @@ def audit_plan(raw: dict[str, Any]) -> dict[str, Any]:
     item_count = unknown_cost = 0
     unknown: Counter[str] = Counter()
     per_day: list[dict[str, Any]] = []
+    # curated 管线承诺城际段有 12306 实测班次（sources.rail 留有选班记录）；legacy 的城际段只是信息条，不要求。
+    rail_scheduled = bool((raw.get("sources") or {}).get("rail"))
 
     if not plan.degraded:
         expected = plan.requested_days or plan.days_count
@@ -112,6 +115,24 @@ def audit_plan(raw: dict[str, Any]) -> dict[str, Any]:
                                     f"{item.name} 的安排不在已记录营业时间内：{item.open_time}",
                                     day=day.day, item_id=item_id))
             start, end = minutes(item.start_time), minutes(item.end_time)
+            if item.type == "transit" and item.path_status == "cross_city":
+                if start is None and rail_scheduled:
+                    issues.append(issue("intercity_schedule_unverified",
+                                        f"城际段 {item.name} 未取得 12306 实测班次，时刻待核实",
+                                        day=day.day, item_id=item_id))
+                elif start is not None and idx > 0 and previous_end is not None:
+                    # 返程：发车时刻要晚于"抵达车站"（前一项的结束，含赴站实测腿）+ 进站余量
+                    slack = start - previous_end
+                    if slack < RAIL_BOARD_BUFFER_MIN:
+                        issues.append(issue(
+                            "return_transfer_tight",
+                            (f"返程班次 {item.start_time} 发车，早于抵达车站的 {hhmm(previous_end)}"
+                             if slack < 0 else
+                             f"返程班次 {item.start_time} 发车，距抵达车站只有 {slack} 分钟，"
+                             f"不足 {RAIL_BOARD_BUFFER_MIN} 分钟进站余量")
+                            + "：需压缩末日行程或改次日返程",
+                            day=day.day, item_id=item_id,
+                            severity="error" if slack < 0 else "warning"))
             if start is not None and end is not None and end <= start and item.type != "transit":
                 issues.append(issue("time_order", f"{item.name} 的结束时间不晚于开始时间",
                                     day=day.day, item_id=item_id))

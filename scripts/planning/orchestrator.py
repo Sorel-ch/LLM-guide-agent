@@ -1,16 +1,19 @@
 """v2 受控专家编排：一次小策展 LLM + 确定性分天/餐宿/排程/核价/补腿。
 
 复用 planning 包内的共享内核（geo/external/legs/assemble），不启动额外线程或 MCP。
+城际题的首日与返程由 12306 的真实车次时刻驱动（见 rail 模块），不再用固定时长。
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import time
 from datetime import datetime, timedelta
 from typing import Any
 
 from .assemble import build_plan_json, extract_json, planning_budget_limits
+from .audit import minutes
 from .evidence import extract_intercity_evidence, extract_price_evidence
 from .experts import (CURATOR_PROMPT, curator_view, deterministic_day_items,
                       hospitality_for_day, parse_curation, preference_coverage, repair_day_hospitality)
@@ -22,8 +25,28 @@ from .introductions import collect_wiki_sources, generate_introductions
 from .quality import correct_item_types, repair_opening
 from .requirements import preserve_core_preferences
 from .routing import order_selected
-from .schedule import adjacent_leg_requests, fill_transit, schedule_day
+from . import rail
+from .schedule import adjacent_leg_requests, fill_transit, hub_leg_requests, is_rail, schedule_day
 from .tools import run_calls
+
+
+def _split_glued(item: dict[str, Any], ext: dict[str, Any]) -> dict[str, Any] | None:
+    """粘连名（"杭州→苏州→留园"）：城际只覆盖前两段，余下是本地首段，拆成独立条目交给补腿——
+    否则本地段挂着 cross_city 永远测不到、价也入不了账。curated 自己写不出这种名字，
+    留着是防手改过的草稿；测得到的到站接驳会取代拆出来的这条占位段。"""
+    parts = item["name"].split("→")
+    if len(parts) <= 2:
+        return None
+    item["name"] = "→".join(parts[:2])
+    if not (resolve_ref(parts[1], ext["pois"]) and resolve_ref(parts[-1], ext["pois"])):
+        return None
+    return {"name": "→".join(parts[1:]), "type": "transit",
+            "start_time": None, "end_time": None, "transport": "", "cost": None,
+            "tip": "", "source": "none", "path_status": "missing"}
+
+
+def _args_key(args: dict) -> str:
+    return json.dumps(args, ensure_ascii=False, sort_keys=True)
 
 
 def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any],
@@ -33,6 +56,24 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
     started = time.perf_counter()
     needs = preserve_core_preferences(needs, question)
     needs["start_date"] = start_date
+    city = needs["destination_city"]
+    origin = needs.get("origin_city") or needs.get("origin") or ""
+    intercity = bool(needs.get("intercity"))
+
+    def day_date(day: int) -> str:
+        return (datetime.strptime(start_date, "%Y-%m-%d")
+                + timedelta(days=day - 1)).strftime("%Y-%m-%d")
+
+    # 城际取数（12306 候选与定价、车站检索）走独立额度，同补腿。它们排在核价之前发生，
+    # 计进 max_external 的话每查一个车站就少核一家门票——所以结果立刻进台账，数量等核价发完再记。
+    rail_log: list[tuple[str, dict]] = []
+
+    def rail_run(calls: list[tuple[str, dict]]) -> list:
+        results = run_calls(calls, quiet)
+        ext["results"] += results
+        rail_log.extend(calls)
+        return results
+
     view = curator_view(needs, ext["pois"])
     llm_result = llm([{"role": "system", "content": CURATOR_PROMPT},
                       {"role": "user", "content": view}],
@@ -45,14 +86,42 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
 
     suggestion = order_selected(selected, ext["pois"], int(needs.get("days") or 1),
                                 ext.get("adcode"))
+    # 去程：让真实车次决定首日从哪一片、几点开始游览。拿不到候选时一切照旧（09:00 起排、班次待核实）。
+    outbound = rail.plan_outbound(suggestion, ext, needs, start_date, rail_run) if intercity else None
+    arrival = None
+    if outbound and outbound.get("train"):
+        begin = minutes(outbound["start"])
+        arrival = {"start": begin, "shape": rail.arrival_shape(begin)}
+        line = (f"C 城际排程    去程 {outbound['train']} {outbound['depart']}–{outbound['arrive']}"
+                f" 到{outbound['alight_station']}，{outbound['start']} 开始游览")
+        if outbound.get("first_stop"):
+            line += f"（首站 {outbound['first_stop']}，接驳 {outbound.get('transfer_minutes') or '未实测'} 分钟）"
+        mark(line)
+    if intercity:
+        warnings += rail.notes(outbound)
     groups = []
     extra_calls = []
+    total_days = len(suggestion["days"])
+
+    def day_entry(index: int, names: list[str]) -> str | None:
+        """到达日以下车站为进入点挑餐宿：到得晚先吃饭，或者当天已经排不下景点。"""
+        if index == 0 and outbound and outbound.get("hub") and (
+                not names or (arrival and arrival["shape"]["lunch_first"])):
+            return outbound["hub"]
+        return None
+
+    def fit_shape(index: int, hospitality: dict[str, str | None]) -> dict[str, str | None]:
+        """到达日排不上的那一餐不排（14:00 后到不吃午饭，20:00 后到连晚饭也不排）。"""
+        shape = arrival["shape"] if (arrival and index == 0) else None
+        return {k: v for k, v in hospitality.items() if shape is None or shape.get(k, True)}
+
     for index, day in enumerate(suggestion["days"]):
         names = day["names"]
-        hospitality = hospitality_for_day(names, ext["pois"], km_between)
+        hospitality = fit_shape(index, hospitality_for_day(
+            names, ext["pois"], km_between, entry=day_entry(index, names)))
         # 全程只有全城候选时，围绕当日末站补一次有限周边搜；不重复全城扫店。
         if names and (not hospitality["lunch"] or not hospitality["dinner"]
-                      or (index < len(suggestion["days"]) - 1 and not hospitality["hotel"])):
+                      or (index < total_days - 1 and not hospitality["hotel"])):
             anchor = ext["pois"][names[-1]]
             extra_calls.append(("get_amap_poi_search", {
                 "types": "050000|100000", "location": anchor["coord"], "radius": 2000,
@@ -62,48 +131,64 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
         results = run_calls(extra_calls[:remaining], quiet)
         ext["results"] += results
         ext["external_count"] += len(results)
-        collect_pois(results, ext["pois"], needs["destination_city"])
+        collect_pois(results, ext["pois"], city)
         mark(f"E 动线餐宿    周边补查 {len(results)} 次")
     used_hospitality: set[str] = set()
     planning_budget = planning_budget_limits(needs, ext["pois"], selected, int(needs.get("days") or 1))
     for index, day in enumerate(suggestion["days"]):
         names = day["names"]
-        hospitality = hospitality_for_day(
+        hospitality = fit_shape(index, hospitality_for_day(
             names, ext["pois"], km_between,
-            next_day=suggestion["days"][index + 1]["names"] if index + 1 < len(suggestion["days"]) else None,
+            next_day=suggestion["days"][index + 1]["names"] if index + 1 < total_days else None,
             used_brands=used_hospitality, core_food_preferences=needs.get("core_food_preferences") or [],
             price_limits={"lunch": planning_budget["meal_per_person_limit"],
                           "dinner": planning_budget["meal_per_person_limit"],
-                          "hotel": planning_budget["hotel_per_night_limit"]})
+                          "hotel": planning_budget["hotel_per_night_limit"]},
+            entry=day_entry(index, names)))
         groups.append({"day": day["day"], "theme": "、".join(needs.get("themes") or []) or "城市游览",
                        "items": deterministic_day_items(day, names, ext["pois"], hospitality,
-                                                       bool(needs.get("intercity")), index == 0,
-                                                       index == len(suggestion["days"]) - 1,
-                                                       needs.get("origin_city") or needs.get("origin") or "",
-                                                       needs["destination_city"])})
+                                                       intercity, index == 0, index == total_days - 1,
+                                                       origin, city,
+                                                       {"start": arrival["start"],
+                                                        "lunch_first": arrival["shape"]["lunch_first"]}
+                                                       if (arrival and index == 0) else None)})
     groups = [g for g in groups if g["items"]]
+    for day in groups:
+        rebuilt = []
+        for item in day["items"]:
+            extra = _split_glued(item, ext)
+            rebuilt.append(item)
+            if extra:
+                rebuilt.append(extra)
+        day["items"] = rebuilt
+    # 去程的班次与时刻先写到达行（票价稍后与其余核价一起查）：营业冲突的替换要按真实到达时刻判断。
+    for direction, _day, item in rail.rail_items(groups):
+        if direction == "outbound":
+            rail.apply_rail(item, outbound)
     warnings += correct_item_types(groups, ext["pois"])
     repairs = repair_opening(groups, ext["pois"], core_food_preferences=needs.get("core_food_preferences") or [])
     repairs += repair_day_hospitality(groups, ext["pois"], needs.get("core_food_preferences") or [])
     for x in suggestion.get("insufficient_days", []):
-        warnings.append(f"day{x['day']} 仅 {x['available']} 个真实景点，未达到每日 {x['minimum']} 个的目标")
+        late = "首日到达较晚，" if x.get("reason") == "late_arrival" else ""
+        warnings.append(f"{late}day{x['day']} 仅 {x['available']} 个真实景点，未达到每日 {x['minimum']} 个的目标")
     # 已选点才有核价必要：景点票价与酒店房价不能用 POI 人均消费推断。
     # size=8：千帆前 3 条常被旅行社软文占满，百科/官网的"门票 免费"页排在第 4 位开外
     # （七里山塘实测 size=3 全软文、size=8 第 4 条就是免费词条）；top_k 只改返回条数，不多花调用。
     pricing = []
     for name in list(dict.fromkeys(item["name"] for day in groups for item in day["items"]
                                    if item["type"] == "attraction")):
-        pricing.append(("qianfan_web_search", {"q": f"{needs['destination_city']} {name} 门票 官方 价格", "size": 8}))
+        pricing.append(("qianfan_web_search", {"q": f"{city} {name} 门票 官方 价格", "size": 8}))
     for day in groups:
         for item in day["items"]:
             if item["type"] == "hotel":
-                pricing.append(("qianfan_web_search", {"q": f"{item['name']} {needs['destination_city']} 每晚 房价", "size": 8}))
+                pricing.append(("qianfan_web_search", {"q": f"{item['name']} {city} 每晚 房价", "size": 8}))
     remaining = max(0, max_external - ext["external_count"]) if max_external else len(pricing)
     if pricing and remaining:
         results = run_calls(pricing[:remaining], quiet)
         ext["results"] += results
         ext["external_count"] += len(results)
         ext["gap_asks"] = [{"tool": t, "args": a} for t, a in pricing[:remaining]]
+    ext["external_count"] += len(rail_log)
     for day in groups:
         for item in day["items"]:
             if item["type"] in ("attraction", "hotel") and item.get("cost") is None:
@@ -115,9 +200,7 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
                     item["source"] = "web_search"
                     item["price_source"] = "qianfan"
                     item["requires_budget_check"] = False
-            if item["type"] == "transit" and item.get("path_status") == "cross_city":
-                origin = needs.get("origin_city") or needs.get("origin") or ""
-                city = needs["destination_city"]
+            if is_rail(item) and "→" in item["name"]:
                 left, right = item["name"].split("→", 1)
                 fact = extract_intercity_evidence(left, right, ext["results"])
                 item["price_evidence"] = fact
@@ -126,110 +209,77 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
                     item["cost"] = fact["value"]
                     item["price_source"] = "qianfan"
                     item["requires_budget_check"] = False
-    # 城际段实测：12306 网页端接口给车次/发到时刻/席别票价（2026-12-13 起）。
-    # 网页搜索对"X到Y 高铁 二等座"基本只回巴士新闻与票价政策，四城 8 条城际段 0 可靠取价；
-    # 12306 一次链路同时补上车次、时刻与价格。走独立额度（同补腿），失败降级保留网页证据。
-    rail_calls = []
-    rail_items = []
-    for day in groups:
-        day_date = (datetime.strptime(start_date, "%Y-%m-%d")
-                    + timedelta(days=day["day"] - 1)).strftime("%Y-%m-%d")
-        rebuilt = []
-        for item in day["items"]:
-            if item["type"] == "transit" and item.get("path_status") == "cross_city" and "→" in item["name"]:
-                parts = item["name"].split("→")
-                # 粘连名（"杭州→苏州→留园"）：城际只覆盖前两段，余下是本地首段，
-                # 拆成独立条目交给补腿——否则本地段挂着 cross_city 永远测不到、价也入不了账。
-                # 不能边遍历边 insert：新条目会被同一轮 for 再处理一次。
-                if len(parts) > 2:
-                    item["name"] = "→".join(parts[:2])
-                    rebuilt.append(item)
-                    local_name = "→".join(parts[1:])
-                    if resolve_ref(parts[1], ext["pois"]) and resolve_ref(parts[-1], ext["pois"]):
-                        rebuilt.append({"name": local_name, "type": "transit",
-                                        "start_time": None, "end_time": None,
-                                        "transport": "", "cost": None, "tip": "",
-                                        "source": "none", "path_status": "missing"})
-                    left, right = parts[0], parts[1]
-                    rail_calls.append(("get_train_ticket",
-                                       {"from_city": left, "to_city": right, "date": day_date}))
-                    rail_items.append(item)
-                    continue
-                left, right = item["name"].split("→", 1)
-                args = {"from_city": left, "to_city": right, "date": day_date}
-                if item is not day["items"][0]:
-                    # 返程：当天最后一个非交通条目的结束时刻 + 60 分钟赴站缓冲之后发车。
-                    # 草稿时间是排程初值：晚餐被排程钳到 17:00 起（schedule_day 同口径），
-                    # 这里不钳的话返程会按草稿 15:30 选班次，真实晚饭 18:25 结束就赶不上了。
-                    ends = []
-                    dinner_seen = False
-                    for x in day["items"]:
-                        if x["type"] == "transit" or not x.get("end_time"):
-                            continue
-                        h, _, m = str(x["end_time"]).partition(":")
-                        if not (h.isdigit() and m.isdigit()):
-                            continue
-                        t = int(h) * 60 + int(m)
-                        if x["type"] == "meal":
-                            t = max(t, (18 * 60 if dinner_seen else 12 * 60 + 30))
-                            dinner_seen = True
-                        ends.append(t)
-                    if ends:
-                        buf = max(ends) + 60
-                        args["depart_after"] = f"{buf // 60:02d}:{buf % 60:02d}"
-                rail_calls.append(("get_train_ticket", args))
-                rail_items.append(item)
-            rebuilt.append(item)
-        day["items"] = rebuilt
-    if rail_calls:
-        rail_results = run_calls(rail_calls, quiet)
-        ext["results"] += rail_results
-        ext["external_count"] += len(rail_results)
-        ext["gap_asks"] = (ext.get("gap_asks") or []) + [{"tool": t, "args": a} for t, a in rail_calls]
-        for item, (_t, _a, payload) in zip(rail_items, rail_results):
-            data = payload.get("data") or {}
-            if not payload.get("ok") or data.get("value") is None:
-                continue    # 超预售期/风控/无车次：保留原有网页证据与待核实状态
-            item["cost"] = data["value"]
-            item["start_time"] = data.get("depart")
-            item["end_time"] = data.get("arrive")
-            item["transport"] = (f"{data['train']} {data.get('from_station','')}→{data.get('to_station','')} "
-                                 f"{data.get('depart')}–{data.get('arrive')}（{data.get('duration')}）"
-                                 f" {data.get('seat_label','二等座')}")
-            item["source"] = "rail_12306"
-            item["price_source"] = "12306"
-            item["requires_budget_check"] = False
-            item["price_evidence"] = {
-                "query": f"12306 {data.get('from')}→{data.get('to')} {data.get('date')}",
-                "title": f"{data['train']} {data.get('depart')}–{data.get('arrive')}",
-                "snippet": (f"{data.get('presale_note','')}；{data.get('seat_label')} {data['value']} 元，"
-                            f"全部席别 {json.dumps(data.get('prices') or {}, ensure_ascii=False)}；"
-                            f"当日同向车次 {data.get('train_count')} 班"),
-                "scope": "person", "value": data["value"], "match_status": "matched",
-                "url": "https://kyfw.12306.cn/otn/leftTicket/init",
-                "date": data.get("date"),
-            }
-    topup, truncated_legs = adjacent_leg_requests(groups, ext["pois"], ext.get("adcode"), needs["destination_city"])
-    if topup:
-        results = run_calls(topup, quiet)
+    # 城际票价：网页搜索对"X到Y 高铁 二等座"基本只回巴士新闻与票价政策（四城 8 条城际段 0 可靠取价），
+    # 12306 一条链路同时给车次、时刻与票价；失败就保留上面的网页证据与待核实状态。
+    topup, truncated_legs = adjacent_leg_requests(groups, ext["pois"], ext.get("adcode"), city)
+    # 到站 → 首条本地条目的接驳：目标是行程里真正排在那里的条目（到得晚先吃饭时是餐厅），
+    # 不一定是选班时量的"离到站最近的景点"。
+    hub_in = None
+    if outbound and outbound.get("hub"):
+        first_local = next((i for i in groups[0]["items"] if i["type"] != "transit"), None)
+        if first_local and first_local["name"] in ext["pois"]:
+            hub_in = rail.hub_leg(groups[0]["day"], outbound["hub"], first_local["name"], ext["pois"])
+    hub_calls = hub_leg_requests([(h["from"], h["to"]) for h in (hub_in,) if h],
+                                 ext["pois"], ext.get("adcode"), city, leg_index(ext))
+    if topup or hub_calls:
+        results = run_calls(topup + hub_calls, quiet)
         ext["results"] += results
-        ext["external_count"] += len(topup)
+        ext["external_count"] += len(results)
     legs = leg_index(ext)
-    fill_transit(groups, legs, truncated_legs)
+    # 返程：末日先按实测腿预排一遍，拿到"最后一项的真实结束时刻"再选班次。
+    # 以前用草稿时间 +60 分钟，而草稿是 09:00 起排的初值，晚饭何时结束它并不知道。
+    back, hub_out = None, None
+    tail = groups[-1]
+    if intercity and tail["items"] and is_rail(tail["items"][-1]):
+        probe = copy.deepcopy(tail)    # fill_transit 不幂等，预排只能在副本上做
+        fill_transit([probe], legs, truncated_legs, hub_in=hub_in if tail is groups[0] else None)
+        schedule_day(probe, legs)
+        stops = [i for i in probe["items"] if i["type"] != "transit" and minutes(i.get("end_time")) is not None]
+        if stops:
+            back = rail.choose_return(minutes(stops[-1]["end_time"]), stops[-1]["name"],
+                                      ext, needs, day_date(tail["day"]), rail_run)
+    # 返程选班时实测的"末站 → 上车站"接驳要进时间线：leg_index 是快照，得重取。
+    legs = leg_index(ext)
+    # 选定的两班按"具体车站 + 车次"定价：城市级查询的同一班车会按乘车区间拆成多行，价格要对应到这一段。
+    price_calls = []
+    wanted = {}
+    for direction, day_no, item in rail.rail_items(groups):
+        info = outbound if direction == "outbound" else back
+        if info and info.get("train"):
+            args = {"from_city": info["board_station"], "to_city": info["alight_station"],
+                    "date": day_date(day_no), "train": info["train"]}
+            price_calls.append(("get_train_ticket", args))
+            wanted[direction] = (item, info, args)
+    priced = {_args_key(a): p for _t, a, p in (rail_run(price_calls) if price_calls else [])}
+    for direction, (item, info, args) in wanted.items():
+        payload = priced.get(_args_key(args))
+        rail.apply_rail(item, info, payload.get("data") if payload and payload.get("ok") else None)
+    if back and back.get("train"):
+        mark(f"F 城际排程    返程 {back['train']} {back['depart']} 发车（{back['board_station']}），"
+             f"末站 {back['activity_end']} 结束，赴站 "
+             f"{back.get('transfer_minutes') or '按固定余量估'} 分钟"
+             + ("" if back.get("feasible", True) else "，赶不上"))
+        if back.get("hub") and back.get("transfer_minutes"):
+            hub_out = rail.hub_leg(tail["day"], back["from_stop"], back["hub"], ext["pois"])
+    fill_transit(groups, legs, truncated_legs, hub_in=hub_in, hub_out=hub_out)
     for day in groups:
         schedule_day(day, legs)
     coverage = preference_coverage(groups, needs.get("core_food_preferences") or [])
     final = json.dumps({"days": groups}, ensure_ascii=False)
-    mark(f"F 路线与校验  补腿 {len(topup)} 条，时间修复 {len(repairs)} 处")
+    mark(f"F 路线与校验  补腿 {len(topup) + len(hub_calls)} 条，时间修复 {len(repairs)} 处")
+    # 选班的依据留在产物里：候选、接驳分钟数、首日为什么换片区/裁景点，复盘直接看它，不靠重跑。
+    # 它得赶在 build_plan_json 之前交给适配器：那里的统一审计据此要求城际行有实测班次
+    # （legacy 的城际段只是信息条，不传也就不要求）。
+    rail_info = {"outbound": outbound, "return": back} if intercity else None
     plan = build_plan_json(needs, question, final, ext, pages, start_date,
                            1, time.perf_counter() - started,
-                           thinking, quiet)
+                           thinking, quiet, rail=rail_info)
     plan["sources"]["agent_runs"] = [{"agent": "AttractionCurator", "selected": len(selected),
                                       "seconds": llm_result["seconds"]}]
     plan["requirement_coverage"] = coverage
     plan["sources"]["routing"] = {k: v for k, v in suggestion.items() if k != "days"}
     plan["sources"]["planning_budget"] = planning_budget
-    plan["sources"]["leg_topup"] = {"requested": len(topup), "truncated": truncated_legs}
+    plan["sources"]["leg_topup"] = {"requested": len(topup) + len(hub_calls), "truncated": truncated_legs}
     for day in plan.get("days", []):
         for item in day["timeline"]:
             if item["type"] == "attraction":
@@ -256,7 +306,8 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
         mark(f"C 景点介绍   参考 wiki 生成 {len(intros)} 段")
     # 核价查询真正发出去的清单要留在产物里：判断"没查 / 查不到"直接看这份，
     # 不靠重跑。与 legacy 的 sources.gap_asks 同一口径（工具 + 参数截 160 字）。
-    if ext.get("gap_asks"):
+    ext["gap_asks"] = (ext.get("gap_asks") or []) + [{"tool": t, "args": a} for t, a in rail_log]
+    if ext["gap_asks"]:
         plan["sources"]["gap_asks"] = [
             {"tool": g["tool"], "args": json.dumps(g["args"], ensure_ascii=False)[:160]}
             for g in ext["gap_asks"]]

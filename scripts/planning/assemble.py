@@ -339,7 +339,10 @@ def planning_budget_limits(needs: dict[str, Any], pois: dict[str, dict],
 
 def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: list,
                     date_used: str, llm_calls: int, seconds: float,
-                    thinking: str, quiet: bool, pre_trimmed: list | None = None) -> dict:
+                    thinking: str, quiet: bool, pre_trimmed: list | None = None,
+                    rail: dict | None = None) -> dict:
+    """pre_trimmed 是此前裁掉的景点；rail 是城际题的选班记录（sources.rail），审计据此要求
+    城际行有 12306 实测班次——不传（legacy）时城际段只是信息条。"""
     plan_id = f"{datetime.now().strftime('%Y-%m-%dT%H-%M-%S')}_{needs.get('destination_city') or 'plan'}"
     got = extract_json(text)
     groups = normalize_groups(got)
@@ -390,7 +393,8 @@ def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: lis
                    "price_source": seg.get("price_source"),
                    "requires_budget_check": bool(seg.get("requires_budget_check")),
                    "location": None, "rating": None, "open_time": None,
-                   "verified": src in ("wiki", "amap"),
+                   # 12306 给出车次、时刻与票价的城际行同样是实测数据；只拿到班次没拿到价时仍待核实。
+                   "verified": src in ("wiki", "amap") or (src == "rail_12306" and cost is not None),
                    "source": src if src in SOURCE_LABELS else "none"}
             # 交通段不做 POI 台账回查：它的 name 是"甲→乙"，模糊匹配会命中终点，
             # 于是给一张交通卡片贴上终点的照片与开放时间。地理信息由 path 承担。
@@ -463,6 +467,9 @@ def build_plan_json(needs: dict, question: str, text: str, ext: dict, pages: lis
         "days": out_days,
         "degraded": False,
     }
+    if rail:
+        # 城际题的选班记录：审计看到它才要求城际行有实测班次（没排上就报 intercity_schedule_unverified）。
+        raw_plan["sources"]["rail"] = rail
     from .budget import enrich_plan
     # 新契约只扩展交付字段，旧 timeline/地图契约不变；历史文件不被回写。
     return enrich_plan(raw_plan)

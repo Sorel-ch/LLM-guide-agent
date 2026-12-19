@@ -57,6 +57,14 @@ RAIL_TIMEOUT = float(os.getenv("RAIL_HTTP_TIMEOUT", "20"))
 RAIL_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
            "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
 RAIL_PRESALE_DAYS = 15          # 实测 12-27（第15天）有数据、12-28 返回错误页
+# 2026-12-19 实测（杭州 HZH→苏州 SZH）：城市级查询把**地级市范围内所有车站的两两组合**都列出来，
+# 同一班车按乘车区间拆成多行——G3272 既是"杭州西→盛泽 07:42"又是"杭州西→常熟 09:18"。
+# 行内 f[6]/f[7] 是乘客这一段的上/下车站，f[4]/f[5] 才是列车始发/终到。上一轮按发车先后挑首班，
+# 挑中的 G3272 下车站是常熟（离苏州老城几十公里），所以默认班次优先城市名开头的市区站，
+# 并把各组合的候选留给规划端按坐标挑。
+RAIL_OUTBOUND_WINDOW = ("07:00", "10:00")   # 去程默认挑这一时段：再早赶不上，再晚半天没了
+RAIL_OPTIONS_PER_PAIR = 4                    # 每个"上车站→下车站"组合留几班候选
+RAIL_OPTIONS_MAX = 24
 RAIL_SEAT_LABELS = {"O": "二等座", "M": "一等座", "A9": "商务座", "P": "特等座",
                     "A1": "硬座", "A2": "软座", "A3": "硬卧", "A4": "软卧",
                     "A6": "高级软卧", "F": "动卧", "WZ": "无座"}
@@ -405,6 +413,65 @@ def _rail_price_value(raw: Any) -> int | None:
     return int(float(m.group(1))) if m else None
 
 
+def _rail_parse_rows(rows: list, code_map: dict) -> list[dict]:
+    """leftTicket 行 → 车次字典。f[6]/f[7] 是**本行乘客的上车站/下车站**（乘车区间两端），
+    不是列车始发/终到（那在 f[4]/f[5]，且常不在 map 里解不出名字）。"""
+    trains = []
+    for row in rows:
+        f = str(row).split("|")
+        if len(f) < 36 or not f[3].startswith(("G", "D", "C", "Z", "T", "K")):
+            continue
+        trains.append({"train_no": f[2], "code": f[3],
+                       "board_station": code_map.get(f[6], f[6]),
+                       "alight_station": code_map.get(f[7], f[7]),
+                       "depart": f[8], "arrive": f[9], "duration": f[10],
+                       "from_station_no": f[16], "to_station_no": f[17], "seat_types": f[35]})
+    return trains
+
+
+def _rail_pick(trains: list[dict], *, depart_after: str | None = None, train: str | None = None,
+               alight_city: str = "", board_city: str = "") -> tuple[list[dict], dict, list[dict]]:
+    """选默认班次并整理候选清单。纯函数，零网络回归直接测。
+
+    - 指定 train：只在该车里取（规划端挑好车次后定价用），不再看时段；给了车站名就只认
+      "这个上车站 → 这个下车站"的那一段——城市级 OD 的同一班车按乘车区间拆成多行，头一行
+      未必是问的那段（2026-12-19 实测：杭州东→苏州 查 G7372，头一行 09:50 到苏州园区 ¥124，
+      到苏州站是 10:03）。
+    - depart_after：取它之后最早的班次；没有更晚的就返回当天末班，来不来得及由调用方按时刻判断。
+    - 都不给：去程默认 07:00-10:00 最早一班。
+    城市级查询到的站遍布全地级市：默认班次只在"站名以到达城市名开头"的行里挑（县级站如
+    常熟/盛泽离市区几十公里），一个都没有才放开。options 按"上车站→下车站"组合各留几班。
+    """
+    fast = sorted((t for t in trains if t["code"][:1] in "GDC"), key=lambda t: t["depart"])
+    fast = fast or sorted(trains, key=lambda t: t["depart"])
+    if train:
+        cand = [t for t in trains if t["code"] == train.upper()]
+        segment = [t for t in cand if (not alight_city or t["alight_station"] == alight_city)
+                   and (not board_city or t["board_station"] == board_city)]
+        cand = segment or cand
+    elif depart_after and re.fullmatch(r"\d{1,2}:\d{2}", depart_after):
+        cand = [t for t in fast if t["depart"] >= depart_after] or [fast[-1]]
+    else:
+        cand = ([t for t in fast if RAIL_OUTBOUND_WINDOW[0] <= t["depart"] <= RAIL_OUTBOUND_WINDOW[1]]
+                or fast)
+    pick = cand[0] if cand else {}
+    key = alight_city.rstrip("市")
+    if not train and key:
+        pick = next((t for t in cand if t["alight_station"].startswith(key)), pick)
+    options, per_pair, seen = [], {}, set()
+    for t in cand:
+        pair = (t["board_station"], t["alight_station"])
+        if (t["code"], *pair) in seen or per_pair.get(pair, 0) >= RAIL_OPTIONS_PER_PAIR:
+            continue
+        seen.add((t["code"], *pair))
+        per_pair[pair] = per_pair.get(pair, 0) + 1
+        options.append({k: t[k] for k in ("code", "depart", "arrive", "duration",
+                                          "board_station", "alight_station")})
+        if len(options) >= RAIL_OPTIONS_MAX:
+            break
+    return cand, pick, options
+
+
 @travel_tool
 def get_train_ticket(
     from_city: str,
@@ -412,23 +479,32 @@ def get_train_ticket(
     date: str,
     seat: str = "O",
     depart_after: str | None = None,
+    options_only: bool = False,
+    train: str | None = None,
 ) -> dict[str, Any]:
     """12306 城际火车票查询：车次、发到时刻与席别票价（网页端接口，非官方开放 API）。
 
-    自用低频查询（一次规划 2 条 OD），不做购票/抢票/批量补数。
+    自用低频查询（一次规划 2~4 次调用），不做购票/抢票/批量补数。
     行程日期超出预售期（15 天）时返回 UPSTREAM_OUT_OF_PRESALE，调用方应降级网页搜索。
+
+    城市级查询（"杭州"→"苏州"）会列出两地范围内所有车站的组合，同一班车按乘车区间拆成多行。
+    data.options 按组合各留几班候选（code/depart/arrive/duration/board_station/alight_station）；
+    默认班次只保证时刻真实，到哪个站离景点近要由调用方按坐标挑——
+    挑好后用 from_city/to_city 传具体车站、train 传车次再查一次拿票价。
 
     Args:
         from_city: 出发城市或车站名，例如 "杭州" 或 "杭州东"。城市名用城市级电报码，覆盖全城车站。
         to_city: 到达城市或车站名。
         date: 乘车日期 YYYY-MM-DD，须在预售期内（今天起 15 天）。
         seat: 席别代码，O=二等座（默认）、M=一等座、A9=商务座、A1=硬座、A3=硬卧、A4=软卧。
-        depart_after: 最早发车时刻 HH:MM；返程用它选"当天活动结束+赴站缓冲"之后的班次，
-            否则默认挑早班车，挂在晚饭后是时间旅行。
+        depart_after: 最早发车时刻 HH:MM；返程用它选"当天活动结束+赴站"之后的班次。
+            没有更晚班次时返回当天末班，调用方按时刻判断来不来得及。
+        options_only: 只返回候选清单 data.options，不查票价（规划端先挑车次再定价，省一次请求）。
+        train: 指定车次号（如 "G1866"），配合具体车站查询，只取"这个上车站 → 这个下车站"那一行的价。
     """
     from datetime import date as _date, timedelta
     query = {"from_city": from_city, "to_city": to_city, "date": date, "seat": seat,
-             "depart_after": depart_after}
+             "depart_after": depart_after, "train": train}
     if seat not in RAIL_SEAT_LABELS:
         return rail_fail("INVALID_ARGUMENT", f"seat 只能是 {'/'.join(RAIL_SEAT_LABELS)}。", query)
     try:
@@ -472,55 +548,48 @@ def get_train_ticket(
                     return rail_fail("UPSTREAM_BLOCKED",
                                      "12306 返回非 JSON（错误页/风控），本次查询失败。", query)
             body = resp.json()
-            rows = (body.get("data") or {}).get("result") or []
-            trains = []
-            for row in rows:
-                f = row.split("|")
-                if len(f) < 36 or not f[3].startswith(("G", "D", "C", "Z", "T", "K")):
-                    continue
-                trains.append({"train_no": f[2], "code": f[3],
-                               "from_station": (body.get("data") or {}).get("map", {}).get(f[6], f[6]),
-                               "to_station": (body.get("data") or {}).get("map", {}).get(f[7], f[7]),
-                               "depart": f[8], "arrive": f[9], "duration": f[10],
-                               "from_station_no": f[16], "to_station_no": f[17], "seat_types": f[35]})
+            data = body.get("data") or {}
+            trains = _rail_parse_rows(data.get("result") or [], data.get("map") or {})
             if not trains:
                 return {**rail_ok({"trains": [], "date": date}, query),
                         "error_code": "UPSTREAM_NO_RESULT"}
-            # 白天首班动车/高铁优先（行程首段 07:00-10:00 出发最常用），否则取最早一班。
-            fast = [t for t in trains if t["code"].startswith(("G", "D", "C"))] or trains
-            fast.sort(key=lambda t: t["depart"])
-            if depart_after and re.fullmatch(r"\d{1,2}:\d{2}", depart_after):
-                later = [t for t in fast if t["depart"] >= depart_after]
-                pick = later[0] if later else fast[-1]   # 没有更晚班次就取当天末班，tip 会提示
-            else:
-                pick = next((t for t in fast if "07:00" <= t["depart"] <= "10:00"), fast[0])
-            resp2 = client.get(f"{RAIL_BASE}/otn/leftTicket/queryTicketPrice",
-                               params={"train_no": pick["train_no"],
-                                       "from_station_no": pick["from_station_no"],
-                                       "to_station_no": pick["to_station_no"],
-                                       "seat_types": pick["seat_types"],
-                                       "train_date": date},
-                               headers={"Referer": referer})
+            cand, pick, options = _rail_pick(trains, depart_after=depart_after, train=train,
+                                             alight_city=to_name, board_city=from_name)
+            if not pick:
+                return rail_fail("UPSTREAM_NO_RESULT",
+                                 f"{from_name}→{to_name} 当天没有车次 {train}", query)
             prices: dict[str, int] = {}
-            if "json" in resp2.headers.get("content-type", ""):
-                data2 = resp2.json().get("data") or {}
-                prices = {k: v for k, v in ((k, _rail_price_value(data2.get(k)))
-                                            for k in RAIL_SEAT_LABELS) if v is not None}
+            if not options_only:
+                prices = _rail_prices(client, pick, date, referer)
             value = prices.get(seat)
             return rail_ok({
                 "date": date, "from": from_name, "to": to_name,
                 "train": pick["code"], "depart": pick["depart"], "arrive": pick["arrive"],
                 "duration": pick["duration"],
-                "from_station": pick["from_station"], "to_station": pick["to_station"],
+                "board_station": pick["board_station"], "alight_station": pick["alight_station"],
                 "seat": seat, "seat_label": RAIL_SEAT_LABELS[seat], "value": value,
                 "prices": {RAIL_SEAT_LABELS[k]: v for k, v in prices.items()},
-                "train_count": len(trains),
-                "alternatives": [{"code": t["code"], "depart": t["depart"], "arrive": t["arrive"]}
-                                 for t in fast[:5] if t["code"] != pick["code"]],
+                "train_count": len(trains), "options": options,
                 "presale_note": f"预售期内实测（{today.isoformat()} 查询）",
             }, query)
     except httpx.HTTPError as exc:
         return rail_fail("UPSTREAM_HTTP_ERROR", f"请求 12306 失败: {exc}", query)
+
+
+def _rail_prices(client: httpx.Client, pick: dict, date: str, referer: str) -> dict[str, int]:
+    """该车次该乘车区间的席别价：键是席别代码，值是整数元；接口没给的席别不出现。"""
+    resp = client.get(f"{RAIL_BASE}/otn/leftTicket/queryTicketPrice",
+                      params={"train_no": pick["train_no"],
+                              "from_station_no": pick["from_station_no"],
+                              "to_station_no": pick["to_station_no"],
+                              "seat_types": pick["seat_types"],
+                              "train_date": date},
+                      headers={"Referer": referer})
+    if "json" not in resp.headers.get("content-type", ""):
+        return {}
+    data = resp.json().get("data") or {}
+    return {k: v for k, v in ((k, _rail_price_value(data.get(k)))
+                              for k in RAIL_SEAT_LABELS) if v is not None}
 
 
 @travel_tool

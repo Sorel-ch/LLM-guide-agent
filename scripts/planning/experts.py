@@ -72,19 +72,24 @@ def hospitality_for_day(day_names: list[str], pois: dict[str, dict],
                         distance: Callable[[dict, dict], float], *, next_day: list[str] | None = None,
                         used_brands: set[str] | None = None,
                         core_food_preferences: list[str] | None = None,
-                        price_limits: dict[str, float] | None = None) -> dict[str, str | None]:
+                        price_limits: dict[str, float] | None = None,
+                        entry: str | None = None) -> dict[str, str | None]:
     """按增量绕行选择餐宿；明确偏好优先于没有证据的泛餐饮。
 
     高德 POI 人均只能作参考；选择阶段不把未知价当免费。
+    entry 是当天的进入点（到达车站）：当天没有景点时它就是挑晚餐与住宿的锚点；
+    午餐排在它与首站之间（到站后先吃饭）时，按到站后的动线挑。
     """
-    if not day_names:
+    entry = entry if entry in pois else None
+    if not day_names and not entry:
         return {"lunch": None, "dinner": None, "hotel": None}
     preferences = core_food_preferences or []
     limits = price_limits or {}
     used_brands = used_brands if used_brands is not None else set()
-    end = pois[day_names[-1]]
-    lunch_before = pois[day_names[0]]
-    lunch_after = pois[day_names[min(1, len(day_names) - 1)]]
+    end = pois[day_names[-1]] if day_names else pois[entry]
+    lunch_before = pois[entry] if entry else pois[day_names[0]]
+    lunch_after = (pois[day_names[0]] if entry else
+                   pois[day_names[min(1, len(day_names) - 1)]]) if day_names else pois[entry]
 
     def ranked(category: str, slot: str) -> list[tuple[tuple, str]]:
         candidates = []
@@ -151,12 +156,16 @@ def preference_coverage(groups: list[dict[str, Any]], preferences: list[str]) ->
 
 def deterministic_day_items(day: dict[str, Any], names: list[str], pois: dict[str, dict],
                             hospitality: dict[str, str | None], intercity: bool,
-                            first: bool, last: bool, origin: str = "", city: str = "") -> list[dict[str, Any]]:
-    """生成可被校验的草稿；时间为排程初值，未知费用不填。"""
-    items: list[dict[str, Any]] = []
-    clock = 9 * 60
+                            first: bool, last: bool, origin: str = "", city: str = "",
+                            arrival: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """生成可被校验的草稿；时间为排程初值，未知费用不填。
 
-    def add(kind: str, name: str, duration: int, tip: str = "") -> None:
+    arrival 是到达日的实测起点（`{"start": 分钟, "lunch_first": 是否先用餐}`）：草稿从这个时刻
+    排起，营业冲突的替换才按真实到达判断；不给时沿用 09:00。"""
+    items: list[dict[str, Any]] = []
+    clock = arrival["start"] if arrival else 9 * 60
+
+    def add(kind: str, name: str, duration: int, tip: str = "", slot: str = "") -> None:
         nonlocal clock
         if name not in pois:
             return
@@ -166,7 +175,7 @@ def deterministic_day_items(day: dict[str, Any], names: list[str], pois: dict[st
         items.append({"name": name, "type": kind, "start_time": f"{start // 60:02d}:{start % 60:02d}",
                       "end_time": f"{end // 60:02d}:{end % 60:02d}", "transport": "",
                       "cost": (poi.get("price") or poi.get("cost")) if kind in ("meal", "hotel") else None,
-                      "tip": tip, "source": "amap"})
+                      "tip": tip, "source": "amap", **({"slot": slot} if slot else {})})
         clock = end
 
     if first and intercity:
@@ -174,12 +183,15 @@ def deterministic_day_items(day: dict[str, Any], names: list[str], pois: dict[st
                          "start_time": None, "end_time": None,
                          "transport": "城际交通，班次、时刻与票价待核实",
                          "cost": None, "tip": "", "source": "none", "path_status": "cross_city"})
+    lunch_first = bool(arrival and arrival.get("lunch_first"))
+    if lunch_first and hospitality.get("lunch"):
+        add("meal", hospitality["lunch"], 60, "到达后先用餐", "lunch")
     for idx, name in enumerate(names):
         add("attraction", name, 90)
-        if idx == 0 and hospitality.get("lunch"):
-            add("meal", hospitality["lunch"], 60, "按当天动线选择")
+        if idx == 0 and not lunch_first and hospitality.get("lunch"):
+            add("meal", hospitality["lunch"], 60, "按当天动线选择", "lunch")
     if hospitality.get("dinner"):
-        add("meal", hospitality["dinner"], 60)
+        add("meal", hospitality["dinner"], 60, "", "dinner")
     if not last and hospitality.get("hotel"):
         add("hotel", hospitality["hotel"], 0)
     if last and intercity:

@@ -151,66 +151,386 @@ def test_orchestrator():
     assert plan["budget_summary"]["known_total"] > 0
 
 
-def test_rail_intercity_pricing():
-    """城际段 12306 实测：票价/车次/时刻入账，失败降级保留待核实；零网络（run_calls 替身）。"""
+STATION = {"上海站": {"type": "交通设施服务;火车站;火车站", "typecode": "150100", "lon": "121.002",
+                     "lat": "30.996", "coord": "121.002,30.996", "adcode": "310100"}}
+
+
+def station(lon, lat):
+    return {**STATION["上海站"], "typecode": "150200", "lon": str(lon), "lat": str(lat),
+            "coord": f"{lon},{lat}"}
+
+RAIL_NEEDS = {"destination_city": "上海", "origin_city": "杭州", "days": 1,
+              "intercity": True, "themes": ["动漫"], "budget_yuan": 500}
+
+
+def _option(code, depart, arrive, board="杭州东", alight="上海"):
+    return {"code": code, "depart": depart, "arrive": arrive, "duration": "01:00",
+            "board_station": board, "alight_station": alight}
+
+
+def _ticket(train, depart, arrive, board, alight, value):
+    return {"ok": True, "data": {
+        "date": "2026-12-25", "from": board, "to": alight, "train": train,
+        "depart": depart, "arrive": arrive, "duration": "01:00",
+        "board_station": board, "alight_station": alight, "seat": "O",
+        "seat_label": "二等座", "value": value, "prices": {"二等座": value, "一等座": value + 40},
+        "train_count": 37, "options": [], "presale_note": "预售期内实测"}}
+
+
+def _leg(seconds):
+    return {"ok": True, "data": {"route": {"paths": [{"cost": {"duration": seconds}}]}}}
+
+
+def _rail_fakes(options, priced, calls_seen, legs):
+    """外部执行替身：12306 候选查询按 from_city 取、定价查询按 train 取；接驳腿按两端坐标给秒数，
+    其余本地腿一律 12 分钟，别的工具一律失败。"""
+    def run(calls, quiet=None):
+        calls_seen.extend(calls)
+        out = []
+        for tool, args in calls:
+            if tool == "get_train_ticket":
+                payload = ({"ok": True, "data": options[args["from_city"]]}
+                           if args.get("options_only") else priced[args["train"]])
+                out.append((tool, args, payload))
+            elif tool == "get_amap_direction":
+                out.append((tool, args, _leg(legs.get((args["origin"], args["destination"]), 720))))
+            else:
+                out.append((tool, args, {"ok": False, "data": {}}))
+        return out
+    return run
+
+
+def _run_intercity(needs, ledger, run):
     import planning.orchestrator as orch
     from datetime import date, timedelta
-    travel = (date.today() + timedelta(days=2)).isoformat()
-    ext = {"pois": POIS, "adcode": "310100", "results": [], "legs": [], "external_count": 0}
     saved = (orch.llm, orch.run_calls, orch.collect_wiki_sources)
-    rail_payload = {"ok": True, "data": {
-        "date": travel, "from": "杭州", "to": "上海", "train": "G7501",
-        "depart": "07:15", "arrive": "08:12", "duration": "00:57",
-        "from_station": "杭州东", "to_station": "上海虹桥",
-        "seat": "O", "seat_label": "二等座", "value": 73,
-        "prices": {"二等座": 73, "一等座": 117}, "train_count": 120,
-        "presale_note": "预售期内实测"}}
-    calls_seen = []
-
-    def fake_calls(calls, quiet):
-        calls_seen.extend(calls)
-        return [(t, a, rail_payload if t == "get_train_ticket" else {"ok": False, "data": {}})
-                for t, a in calls]
-
     try:
-        orch.llm = lambda *a, **k: {"text": json.dumps({"selected": [{"candidate_id": "动漫馆"},
-            {"candidate_id": "老街"}]}), "seconds": 0.1}
-        orch.run_calls = fake_calls
+        orch.llm = lambda *a, **k: {"text": json.dumps({"selected": [
+            {"candidate_id": "动漫馆"}, {"candidate_id": "老街"}]}), "seconds": 0.1}
+        orch.run_calls = run
         orch.collect_wiki_sources = lambda *a, **k: {}
-        plan = run_curated_plan(needs={"destination_city": "上海", "origin_city": "杭州",
-                                      "days": 1, "intercity": True, "themes": ["动漫"],
-                                      "budget_yuan": 500}, question="测试", ext=ext, pages=[],
-                                start_date=travel, thinking="off", quiet=True,
-                                max_external=32, mark=lambda _: None)
-        legs = [i for i in plan["days"][0]["timeline"]
-                if i["type"] == "transit" and i.get("path_status") == "cross_city"]
-        assert legs, "缺城际段"
-        out = next(i for i in legs if i["name"] == "杭州→上海")
-        assert out["cost"] == 73 and out["price_source"] == "12306"
-        assert out["source"] == "rail_12306" and not out["requires_budget_check"]
-        # 排程后真实发到时刻必须保留（旧逻辑把 cross_city 一律抹成 null）。
-        assert out["start_time"] == "07:15" and out["end_time"] == "08:12"
-        assert "G7501" in out["transport"]
-        assert out["price_evidence"]["match_status"] == "matched"
-        assert out["price_evidence"]["snippet"] and "二等座" in out["price_evidence"]["snippet"]
-        # 返程也发了查询（同日往返），且预算按已知计。
-        assert any(t == "get_train_ticket" and a["from_city"] == "上海" for t, a in calls_seen)
-        assert "unknown_intercity_price" not in [i["code"] for i in plan["quality"]["issues"]]
-        # 失败降级：工具返回 ok=False 时保留待核实，不入账。
-        rail_payload["ok"] = False
-        rail_payload["error_code"] = "UPSTREAM_OUT_OF_PRESALE"
-        plan2 = run_curated_plan(needs={"destination_city": "上海", "origin_city": "杭州",
-                                       "days": 1, "intercity": True, "themes": ["动漫"],
-                                       "budget_yuan": 500}, question="测试",
-                                 ext={**ext, "results": [], "external_count": 0}, pages=[],
-                                 start_date=travel, thinking="off", quiet=True,
-                                 max_external=32, mark=lambda _: None)
-        out2 = next(i for i in plan2["days"][0]["timeline"] if i["name"] == "杭州→上海")
-        # model_dump(exclude_none=True)：cost=None 不落键，取 get 判缺省。
-        assert out2.get("cost") is None and out2["requires_budget_check"]
-        assert out2.get("start_time") is None
+        ext = {"pois": dict(ledger), "adcode": "310100", "results": [], "legs": [], "external_count": 0}
+        return run_curated_plan(needs=needs, question="测试", ext=ext, pages=[],
+                                start_date=(date.today() + timedelta(days=2)).isoformat(),
+                                thinking="off", quiet=True, max_external=32, mark=lambda _: None)
     finally:
         orch.llm, orch.run_calls, orch.collect_wiki_sources = saved
+
+
+def test_rail_intercity_pricing():
+    """城际段由 12306 真实时刻驱动：去程按"最早能开始游览"选班并锚定首日，返程按末日真实排程选班；
+    票价/车次/时刻入账，车站接驳是实测腿。零网络（run_calls 替身）。"""
+    # 两家餐厅都按全天营业算：这组测的是城际排程，不掺营业替换（晚间餐厅 16:00 才开门）。
+    ledger = {**POIS, "晚间餐厅": {**POIS["晚间餐厅"], "opentime": "09:00-24:00"}, **STATION}
+    calls = []
+    options = {"杭州": {"options": [
+        _option("G7503", "08:40", "09:30", "杭州西", "上海"),      # 到得晚：09:54 才能开始
+        _option("G7502", "06:30", "07:20", "杭州东", "上海虹桥"),  # 下车站换不出坐标，不参与比较
+        _option("G7501", "07:15", "08:12", "杭州东", "上海")]},    # 接驳 24 分钟，09:00 开始
+        "上海": {"options": [_option("G7510", "19:10", "20:05", "上海", "杭州东"),
+                             _option("G7509", "18:20", "19:15", "上海", "杭州东")]}}
+    priced = {"G7501": _ticket("G7501", "07:15", "08:12", "杭州东", "上海", 73),
+              "G7510": _ticket("G7510", "19:10", "20:05", "上海", "杭州东", 78)}
+    legs = {("121.002,30.996", "121.0,31.0"): 1440,      # 上海站→动漫馆：24 分钟
+            ("121.012,31.012", "121.002,30.996"): 900}   # 午间餐厅→上海站：15 分钟
+    plan = _run_intercity(RAIL_NEEDS, ledger, _rail_fakes(options, priced, calls, legs))
+    rows = plan["days"][0]["timeline"]
+    names = [r["name"] for r in rows]
+    assert names[:3] == ["杭州→上海", "上海站→动漫馆", "动漫馆"], names
+    assert names[-3:] == ["午间餐厅", "午间餐厅→上海站", "上海→杭州"], names
+    out, back = rows[0], rows[-1]
+    assert out["cost"] == 73 and out["price_source"] == "12306" and not out["requires_budget_check"]
+    assert out["start_time"] == "07:15" and out["end_time"] == "08:12" and out["verified"]
+    assert out["source"] == "rail_12306" and "G7501 杭州东→上海 07:15–08:12" in out["transport"]
+    assert out["price_evidence"]["match_status"] == "matched"
+    assert "二等座" in out["price_evidence"]["snippet"]
+    # 到站接驳是实测腿：到得早在车站等到 08:36 再走，首个景点仍不早于 09:00。
+    assert (rows[1]["start_time"], rows[1]["end_time"], rows[1]["path_status"]) == ("08:36", "09:00", "measured")
+    assert rows[2]["start_time"] == "09:00"
+    # 返程：末日先按实测腿预排（晚餐 18:00 结束）再查"之后"的班次；赴站 15 分钟实测，
+    # 18:20 那班只剩 5 分钟余量被跳过，选 19:10 的 G7510。
+    assert (back["start_time"], back["end_time"], back["cost"]) == ("19:10", "20:05", 78)
+    assert (rows[-2]["start_time"], rows[-2]["end_time"]) == ("18:00", "18:15")
+    info = plan["sources"]["rail"]
+    assert info["outbound"]["train"] == "G7501" and info["outbound"]["transfer_minutes"] == 24
+    assert info["outbound"]["start"] == "09:00"
+    assert [c["train"] for c in info["outbound"]["candidates"]] == ["G7501", "G7503"]
+    assert info["return"]["train"] == "G7510" and info["return"]["feasible"]
+    assert info["return"]["activity_end"] == "18:00" and info["return"]["depart_after"] == "19:00"
+    # 两班都按"具体车站 + 车次"定价；返程候选查询带 depart_after。
+    priced_calls = [a for t, a in calls if t == "get_train_ticket" and a.get("train")]
+    assert [(a["from_city"], a["to_city"], a["train"]) for a in priced_calls] == [
+        ("杭州东", "上海", "G7501"), ("上海", "杭州东", "G7510")]
+    assert any(t == "get_train_ticket" and a.get("depart_after") == "19:00" for t, a in calls)
+    codes = {i["code"] for i in plan["quality"]["issues"]}
+    assert not codes & {"return_transfer_tight", "intercity_schedule_unverified",
+                        "local_leg_unmeasured", "unknown_intercity_price"}
+    assert not plan["degraded"]
+    assert plan["budget_summary"]["categories"]["intercity_transport"]["known_subtotal"] == 151
+    # 到得晚：13:54 才能开始游览，先吃饭；第二站要游到 18:11 以后，排不下就挪走。
+    late = {"杭州": {"options": [_option("G7666", "12:30", "13:30")]}, "上海": options["上海"]}
+    plan = _run_intercity(RAIL_NEEDS, ledger, _rail_fakes(
+        late, {**priced, "G7666": _ticket("G7666", "12:30", "13:30", "杭州东", "上海", 73)}, calls, legs))
+    rows = plan["days"][0]["timeline"]
+    names = [r["name"] for r in rows]
+    out = plan["sources"]["rail"]["outbound"]
+    assert out["start"] == "13:54" and out["kept"] == ["动漫馆"] and out["dropped"] == ["老街"]
+    assert out["spare"] == ["老街"] and plan["sources"]["routing"]["spare"] == ["老街"]
+    assert plan["sources"]["routing"]["thin_days"] == [1] and plan["days"][0]["sights"] == 1
+    assert names[:4] == ["杭州→上海", "上海站→晚间餐厅", "晚间餐厅", "晚间餐厅→动漫馆"], names
+    assert (rows[1]["start_time"], rows[1]["end_time"]) == ("13:30", "13:42")
+    assert (rows[2]["start_time"], rows[2]["end_time"]) == ("13:42", "14:42")
+    assert (rows[4]["name"], rows[4]["start_time"], rows[4]["end_time"]) == ("动漫馆", "14:54", "16:24")
+    assert any("13:54 才能开始游览：首日只排得下 1 个景点" in w for w in plan["sources"]["curation_warnings"])
+    assert any("首日到达较晚" in w for w in plan["sources"]["curation_warnings"])
+    # 一班都赶不上：赴站 15 分钟 18:15 到，18:20 发车只剩 5 分钟进站，记 warning 并如实选它；
+    # 赴站要 30 分钟时班次早于抵达车站，记 error、行内提示，方案降级。
+    tight = {"杭州": options["杭州"], "上海": {"options": [_option("G7509", "18:20", "19:15", "上海", "杭州东")]}}
+    priced["G7509"] = _ticket("G7509", "18:20", "19:15", "上海", "杭州东", 78)
+    plan = _run_intercity(RAIL_NEEDS, ledger, _rail_fakes(tight, priced, calls, legs))
+    tight_issues = [i for i in plan["quality"]["issues"] if i["code"] == "return_transfer_tight"]
+    assert plan["sources"]["rail"]["return"]["feasible"] is False and plan["sources"]["rail"]["return"]["slack"] == 5
+    assert len(tight_issues) == 1 and tight_issues[0]["severity"] == "warning" and not plan["degraded"]
+    far = {**legs, ("121.012,31.012", "121.002,30.996"): 1800}
+    plan = _run_intercity(RAIL_NEEDS, ledger, _rail_fakes(tight, priced, calls, far))
+    assert plan["sources"]["rail"]["return"]["slack"] == -10 and plan["degraded"]
+    assert "早于可赴站时刻" in plan["days"][0]["timeline"][-1]["tip"]
+    # 失败降级：12306 不可用时班次与时刻保持待核实，首日照旧 09:00 起排，两条城际行都报出来。
+    def down(sent, quiet):
+        calls.extend(sent)
+        return [(t, a, {"ok": False, "data": {}}) for t, a in sent]
+    plan = _run_intercity(RAIL_NEEDS, ledger, down)
+    rows = plan["days"][0]["timeline"]
+    rail_rows = [r for r in rows if r.get("path_status") == "cross_city"]
+    # model_dump(exclude_none=True)：cost=None 不落键，取 get 判缺省。
+    assert [r["name"] for r in rail_rows] == ["杭州→上海", "上海→杭州"]
+    assert all(r.get("start_time") is None and r.get("cost") is None and r["requires_budget_check"]
+               for r in rail_rows)
+    assert rail_rows[0]["source"] == "none"      # 没选上班次就不冒充 12306
+    assert next(r for r in rows if r["type"] == "attraction")["start_time"] == "09:00"
+    assert not any(r["type"] == "transit" and r["name"].endswith("→上海站") for r in rows)
+    codes = [i["code"] for i in plan["quality"]["issues"]]
+    assert codes.count("intercity_schedule_unverified") == 2
+    assert plan["sources"]["rail"]["outbound"]["status"] == plan["sources"]["rail"]["return"]["status"] == "unverified"
+    assert any("未取得去程的 12306 实测班次" in w for w in plan["sources"]["curation_warnings"])
+
+
+def test_rail_selection_rules():
+    """选班用到的纯函数，零网络：12306 行解析（上/下车站是乘车区间两端）、默认班次不挑到县级站的、
+    到站判定与到达日裁剪。"""
+    from planning import rail
+    from planning.runtime import travel_mcp
+    code_map = {"HGH": "杭州西", "SHZ": "盛泽", "CSH": "常熟", "OHH": "苏州南", "OZH": "苏州北"}
+
+    def row(code, board, alight, depart, arrive, segment):
+        # f[4]/f[5] 是列车始发/终到，f[6]/f[7] 才是这一段的上/下车站。
+        f = [""] * 40
+        f[2], f[3], f[4], f[5] = "24000" + code + "00", code, "AOH", "SHH"
+        f[6], f[7], f[8], f[9], f[10] = board, alight, depart, arrive, "02:13"
+        f[16], f[17], f[35] = segment[0], segment[1], "OM9"
+        return "|".join(f)
+
+    # 2026-12-19 实测（杭州→苏州）：同一班 G3272 按乘车区间拆成两行，07:42 到盛泽、09:18 到常熟。
+    trains = travel_mcp._rail_parse_rows([
+        row("G3272", "HGH", "SHZ", "07:05", "07:42", ("01", "05")),
+        row("G3272", "HGH", "CSH", "07:05", "09:18", ("01", "11")),
+        row("C3672", "HGH", "OHH", "06:55", "07:38", ("01", "07")),
+        row("C3062", "HGH", "OHH", "07:18", "08:02", ("01", "07")),
+        row("G1866", "HGH", "OZH", "07:27", "09:02", ("01", "09"))], code_map)
+    assert len(trains) == 5
+    assert (trains[1]["board_station"], trains[1]["alight_station"]) == ("杭州西", "常熟")
+    assert (trains[1]["from_station_no"], trains[1]["to_station_no"]) == ("01", "11")  # 定价跟着乘车区间走
+    cand, pick, options = travel_mcp._rail_pick(trains, alight_city="苏州")
+    # 按发车先后挑首班会挑到 G3272（下车站是常熟，离市区几十公里）；默认班次只认城市名开头的站。
+    assert pick["code"] == "C3062" and pick["alight_station"] == "苏州南"
+    assert "C3672" not in [t["code"] for t in cand]    # 06:55 早于默认的 07:00–10:00 窗口
+    assert [(o["board_station"], o["alight_station"]) for o in options] == [
+        ("杭州西", "盛泽"), ("杭州西", "常熟"), ("杭州西", "苏州南"), ("杭州西", "苏州北")]
+    _, pick, options = travel_mcp._rail_pick(trains, depart_after="07:10", alight_city="苏州")
+    assert pick["code"] == "C3062" and len(options) == 2
+    _, pick, options = travel_mcp._rail_pick(trains, depart_after="12:00", alight_city="苏州")
+    assert pick["code"] == "G1866" and len(options) == 1       # 没有更晚的班次：当天末班
+    _, pick, options = travel_mcp._rail_pick(trains, train="g3272", alight_city="苏州")
+    assert pick["alight_station"] == "盛泽" and len(options) == 2    # 指定车次：只在该车里取
+    many = [{"code": f"G{i:04d}", "depart": f"07:{i:02d}", "arrive": "09:00", "duration": "02:00",
+             "board_station": "杭州西", "alight_station": "苏州"} for i in range(6)]
+    assert len(travel_mcp._rail_pick(many)[2]) == travel_mcp.RAIL_OPTIONS_PER_PAIR
+    # 指定车次定价只认"这个上车站 → 这个下车站"那一段：2026-12-19 实测杭州东→苏州 查 G7372，
+    # 头一行 09:50 到苏州园区（¥124），到苏州站是 10:03；对不上车站才退回头一行。
+    pair = [{"code": "G7372", "depart": "08:09", "arrive": "09:50", "duration": "01:41",
+             "board_station": "杭州东", "alight_station": "苏州园区"},
+            {"code": "G7372", "depart": "08:09", "arrive": "10:03", "duration": "01:54",
+             "board_station": "杭州东", "alight_station": "苏州"}]
+    exact = lambda to, frm="杭州东": travel_mcp._rail_pick(pair, train="G7372", alight_city=to,
+                                                         board_city=frm)[1]["arrive"]
+    assert exact("苏州") == "10:03" and exact("苏州园区") == "09:50"
+    assert exact("苏州", "杭州西") == "09:50" and exact("杭州北") == "09:50"
+    assert rail.station_in_ledger("苏州南", {"苏州南站": {"coord": "1,1"}}) == "苏州南站"
+    assert rail.station_in_ledger("苏州", {"苏州火车站": {"coord": "1,1"}}) == "苏州火车站"
+    # 停车场、进出站口不能当车站；站名条目没有坐标也不认。
+    assert rail.station_in_ledger("苏州南", {"苏州南站-停车场": {"coord": "1,1"}, "苏州南": {}}) is None
+    assert rail.est_minutes(1.0) == 17 and rail.est_minutes(1.47) == 24 and rail.est_minutes(6.0) == 50
+    assert rail.arrival_shape(9 * 60) == {"lunch": True, "lunch_first": False, "dinner": True}
+    assert rail.arrival_shape(13 * 60 + 54) == {"lunch": True, "lunch_first": True, "dinner": True}
+    assert rail.arrival_shape(14 * 60) == {"lunch": False, "lunch_first": False, "dinner": True}
+    assert rail.arrival_shape(20 * 60) == {"lunch": False, "lunch_first": False, "dinner": False}
+    line = {"A": poi("风景名胜", 121.0, 31.0), "B": poi("风景名胜", 121.01, 31.0),
+            "C": poi("风景名胜", 121.02, 31.0)}
+    assert rail.arrival_day_fit(["A", "B", "C"], line, 9 * 60) == (["A", "B", "C"], [])
+    # 13:54 到：先吃饭，14:54 才开始，第二站要游到 18:00 之后——排不下；必去点例外。
+    assert rail.arrival_day_fit(["A", "B", "C"], line, 13 * 60 + 54) == (["A"], ["B", "C"])
+    assert rail.arrival_day_fit(["A", "B", "C"], line, 13 * 60 + 54, ["B"]) == (["A", "B"], ["C"])
+
+
+def test_rail_day_shaping():
+    """去程换首日、裁到达日并挪位；接驳腿进时间线的排程；返程余量的审计口径。零网络。"""
+    from planning import rail
+    from planning.audit import audit_plan
+    from planning.schedule import hhmm, schedule_day
+    ledger = {**POIS, "西湖": poi("风景名胜", 120.13, 30.25), "雷峰塔": poi("风景名胜", 120.15, 30.24),
+              "东方明珠": poi("风景名胜", 121.0, 31.0), "豫园": poi("风景名胜", 121.02, 31.02),
+              **STATION}
+    seen = []
+    # 分天自西向东：第 1 天原是西湖一片；到站离东方明珠最近，首日换成第 2 天那一片。
+    suggestion = order_selected(["西湖", "雷峰塔", "东方明珠", "豫园"], ledger, 2, "310100")
+    assert "西湖" in suggestion["days"][0]["names"]
+    # 按"最早能开始游览"选班：07:00 那班到得最早，但下车站的接驳没测到，别的站测到了就不拿它硬估；
+    # 07:30 那班到虹桥，赴景点要 120 分钟；08:00 那班 09:30 到上海站，接驳 12 分钟，反而最先开始。
+    far = {**ledger, "上海虹桥站": station(121.2, 31.2), "上海南站": station(121.0, 30.9)}
+    races = {"杭州": {"options": [
+        _option("G7", "07:00", "07:40", "杭州东", "上海南"),
+        _option("G9", "07:30", "08:10", "杭州东", "上海虹桥"),
+        _option("G1", "08:00", "09:30", "杭州东", "上海")]}}
+
+    def race_run(sent, quiet=None, fail_all=False):
+        seen.extend(sent)
+        out = []
+        for t, a in sent:
+            if t == "get_train_ticket":
+                out.append((t, a, {"ok": True, "data": races[a["from_city"]]}))
+            elif fail_all or a["origin"] == "121.0,30.9":        # 到上海南站的接驳测不到
+                out.append((t, a, {"ok": False, "data": {}}))
+            else:
+                out.append((t, a, _leg(7200 if a["origin"] == "121.2,31.2" else 720)))
+        return out
+    ext = {"pois": far, "results": [], "adcode": "310100", "legs": [], "external_count": 0}
+    out = rail.plan_outbound(suggestion, ext, RAIL_NEEDS, "2026-12-25", race_run)
+    assert out["train"] == "G1" and out["day_swapped"] == 2
+    assert out["hub"] == "上海站" and out["first_stop"] == "东方明珠"
+    assert out["status"] == "measured" and out["transfer_minutes"] == 12 and out["start"] == "09:42"
+    assert [(c["train"], c["transfer_minutes"]) for c in out["candidates"]] == [("G1", 12), ("G9", 120)]
+    assert suggestion["days"][0]["names"] == ["东方明珠", "豫园"] and suggestion["days"][0]["day"] == 1
+    assert set(suggestion["days"][1]["names"]) == {"西湖", "雷峰塔"} and suggestion["days"][1]["day"] == 2
+    assert [t for t, a in seen][:2] == ["get_train_ticket", "get_amap_direction"]
+    assert rail.notes(out) == ["去程到 上海，首日改排离到站最近的东方明珠 一片（原第 2 天）"]
+    # 接驳一班都没测到：全体按固定余量估，并列取晚发车的，状态如实写 estimated。
+    suggestion = order_selected(["西湖", "雷峰塔", "东方明珠", "豫园"], ledger, 2, "310100")
+    out = rail.plan_outbound(suggestion, {**ext, "results": []}, RAIL_NEEDS, "2026-12-25",
+                             lambda sent: race_run(sent, fail_all=True))
+    assert out["train"] == "G9" and out["status"] == "estimated" and out["transfer_minutes"] is None
+    assert out["start"] == "09:00" and any("按 30 分钟估算" in w for w in rail.notes(out))
+    # 台账里没有的车站补火车站类检索（150200 是火车站，150100 是机场）；只收车站本体。
+    seen.clear()
+    pois = {}
+    def station_search(sent, quiet=None):
+        seen.extend(sent)
+        return [("get_amap_poi_search", a, {"ok": True, "data": {"pois": [
+            {"name": a["keywords"], "location": "120.711549,31.341215", "typecode": "150200", "adcode": "320500"},
+            {"name": a["keywords"] + "(进站口)", "location": "120.710567,31.341312",
+             "typecode": "150202", "adcode": "320500"}]}}) for _t, a in sent]
+    assert rail._resolve_stations(["苏州园区"], pois, "苏州", {"results": []}, station_search) == {
+        "苏州园区": "苏州园区站"}
+    assert list(pois) == ["苏州园区站"]
+    assert seen == [("get_amap_poi_search", {"keywords": "苏州园区站", "city": "苏州", "types": "150200",
+                                            "offset": 3, "show_fields": "business,photos"})]
+    # 市区站优先：候选里的苏州站、苏州北站台账已有，就不再把检索名额花在常熟、盛泽上（县级站离景点
+    # 几十公里，实测接驳轮不到）。市区站凑不够三个要实测的站时才轮到它们。
+    seen.clear()
+    pois = {"苏州站": station(120.611, 31.330), "苏州北站": station(120.644, 31.422)}
+    resolved = rail._resolve_stations(["常熟", "盛泽", "苏州南", "苏州北", "苏州园区", "苏州"], pois, "苏州",
+                                      {"results": []}, station_search)
+    assert resolved == {"苏州南": "苏州南站", "苏州北": "苏州北站", "苏州园区": "苏州园区站", "苏州": "苏州站"}
+    assert [a["keywords"] for _t, a in seen] == ["苏州南站", "苏州园区站"]
+    seen.clear()
+    assert rail._resolve_stations(["常熟", "苏州南"], {}, "苏州", {"results": []}, station_search) == {
+        "常熟": "常熟站", "苏州南": "苏州南站"}
+    assert [a["keywords"] for _t, a in seen] == ["苏州南站", "常熟站"]
+    # 返程那一步：台账里已经有四个市区的火车站，候选里的太仓南、张家港、盛泽就不再查了。
+    seen.clear()
+    pois = {name: station(120.6, 31.3) for name in ("苏州站", "苏州北站", "苏州园区站", "苏州南站")}
+    assert rail._resolve_stations(["太仓南", "张家港", "苏州", "盛泽", "苏州南"], pois, "苏州",
+                                  {"results": []}, station_search) == {"苏州": "苏州站", "苏州南": "苏州南站"}
+    assert seen == []
+    # 到得晚：首日只留得下 1 个；路径从东方明珠起步是"外滩→豫园"，裁下的外滩挪进还有空位的第 2 天，
+    # 第 2 天满了，再裁下的豫园进备选。
+    near = {**ledger, "外滩": poi("风景名胜", 121.02, 31.01), "南京路": poi("风景名胜", 121.0, 31.02),
+            "人民广场": poi("风景名胜", 121.0, 31.03)}
+    suggestion = {"days": [{"day": 1, "names": ["东方明珠", "豫园", "外滩"], "km": 0},
+                           {"day": 2, "names": ["南京路", "人民广场"], "km": 0}], "spare": []}
+    ext = {"pois": near, "results": [], "adcode": "310100", "legs": [], "external_count": 0}
+    out = rail.plan_outbound(suggestion, ext, RAIL_NEEDS, "2026-12-25",
+                             _rail_fakes({"杭州": {"options": [_option("G2", "12:30", "13:30")]}}, {}, seen, {}))
+    assert out["start"] == "13:42" and out["kept"] == ["东方明珠"] and out["dropped"] == ["外滩", "豫园"]
+    assert out["moved"] == [{"name": "外滩", "day": 2}] and out["spare"] == ["豫园"]
+    assert suggestion["days"][0]["names"] == ["东方明珠"]
+    assert len(suggestion["days"][1]["names"]) == 3 and "外滩" in suggestion["days"][1]["names"]
+    assert suggestion["spare"] == ["豫园"] and suggestion["thin_days"] == [1]
+    assert suggestion["insufficient_days"] == [
+        {"day": 1, "available": 1, "minimum": 2, "reason": "late_arrival"}]
+    assert any("外滩挪到第 2 天" in w and "豫园列为备选" in w for w in rail.notes(out))
+    # 接驳腿是普通交通段：到站行之后、首条本地条目之前；末站→上车站在返程行之前。
+    legs = [{"a": "上海站", "b": "动漫馆", "a_coord": "121.002,30.996", "b_coord": "121.0,31.0",
+             "minutes": 24, "mode": "transit", "fee": None},
+            {"a": "晚间餐厅", "b": "上海站", "a_coord": "121.011,31.011", "b_coord": "121.002,30.996",
+             "minutes": 15, "mode": "walking", "fee": None}]
+    day = {"day": 1, "items": [
+        {"name": "杭州→上海", "type": "transit", "path_status": "cross_city",
+         "start_time": "07:15", "end_time": "08:12"},
+        {"name": "动漫馆", "type": "attraction"}, {"name": "晚间餐厅", "type": "meal", "slot": "dinner"},
+        {"name": "上海→杭州", "type": "transit", "path_status": "cross_city",
+         "start_time": "17:30", "end_time": "18:20"}]}
+    fill_transit([day], legs, [], hub_in=rail.hub_leg(1, "上海站", "动漫馆", ledger),
+                 hub_out=rail.hub_leg(1, "晚间餐厅", "上海站", ledger))
+    schedule_day(day, legs)
+    items = day["items"]
+    assert [i["name"] for i in items] == ["杭州→上海", "上海站→动漫馆", "动漫馆", "动漫馆→晚间餐厅",
+                                         "晚间餐厅", "晚间餐厅→上海站", "上海→杭州"]
+    # 到得早在车站等到 08:36 再走（接驳 24 分钟），首个景点仍是 09:00。
+    assert (items[1]["start_time"], items[1]["end_time"]) == ("08:36", "09:00")
+    assert (items[2]["start_time"], items[2]["end_time"]) == ("09:00", "10:30")
+    assert (items[4]["start_time"], items[4]["end_time"]) == ("17:00", "18:00")
+    assert (items[5]["start_time"], items[5]["end_time"]) == ("18:00", "18:15")
+    # 17:30 的班次早于 18:15 抵达车站：行内明说赶不上。
+    assert "早于可赴站时刻" in items[6]["tip"]
+    # 接驳没测到时才退回固定余量，并在到达行上说明这是估算。
+    late = {"day": 1, "items": [
+        {"name": "杭州→上海", "type": "transit", "path_status": "cross_city",
+         "start_time": "12:30", "end_time": "13:30"},
+        {"name": "晚间餐厅", "type": "meal", "slot": "lunch"}, {"name": "动漫馆", "type": "attraction"}]}
+    schedule_day(late, [])
+    assert (late["items"][1]["start_time"], late["items"][1]["end_time"]) == ("14:00", "15:00")
+    assert "按 30 分钟估算" in late["items"][0]["tip"]
+
+    def return_issues(depart, rail_scheduled=True):
+        """depart=None 表示返程行没有时刻。赴站腿 18:15 结束，进站余量 30 分钟。"""
+        reach = 18 * 60 + 15
+        raw = {"plan_id": "p", "destination": "上海", "days_count": 1,
+               "days": [{"day": 1, "sights": 2, "timeline": [
+                   {"type": "meal", "name": "晚间餐厅", "start_time": "17:00", "end_time": "18:00"},
+                   {"type": "transit", "name": "晚间餐厅→上海站", "path_status": "measured",
+                    "start_time": "18:00", "end_time": "18:15"},
+                   {"type": "transit", "name": "上海→杭州", "path_status": "cross_city",
+                    "start_time": None if depart is None else hhmm(reach + depart), "end_time": "20:00"}]}],
+               "sources": {"rail": {"outbound": {}}} if rail_scheduled else {}}
+        return {i["code"]: i["severity"] for i in audit_plan(raw)["issues"] if i["code"] in (
+            "return_transfer_tight", "intercity_schedule_unverified")}
+    assert return_issues(30) == {}
+    assert return_issues(5) == {"return_transfer_tight": "warning"}
+    assert return_issues(-10) == {"return_transfer_tight": "error"}
+    # 没排上班次的城际行：curated（留有 sources.rail）要报出来；legacy 的城际段只是信息条。
+    assert return_issues(None) == {"intercity_schedule_unverified": "warning"}
+    assert return_issues(None, rail_scheduled=False) == {}
+    assert return_issues(5, rail_scheduled=False) == {"return_transfer_tight": "warning"}
 
 
 def test_requirement_structure_and_preferences():
@@ -307,4 +627,6 @@ if __name__ == "__main__":
     test_requirement_structure_and_preferences()
     test_introductions_and_schedule()
     test_rail_intercity_pricing()
-    print("7 组策展与景点介绍测试通过")
+    test_rail_selection_rules()
+    test_rail_day_shaping()
+    print("9 组策展、城际排程与景点介绍测试通过")
