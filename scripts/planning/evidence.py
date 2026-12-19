@@ -67,6 +67,12 @@ AMBIGUOUS_PRICE_RE = re.compile(r"游船|船票|讲解|观光车|索道|套餐|�
 PRICE_RANGE_RE = re.compile(r"\d+(?:\.\d+)?\s*[-~—至到]\s*\d+(?:\.\d+)?\s*元")
 # 校内/园内收费设施：它们的价格不是景点门票（武汉大学竹园游泳池 200 元实测被当成门票）。
 FACILITY_RE = re.compile(r"游泳池|健身房|停车|寄存|租赁|押金|观光车|索道|缆车|电梯|摆渡")
+# 房产挂牌页不是酒店：数字是每平米单价或总价（2026-12-19 武汉实测："滨湖大厦|…133.91平方米
+# 房源信息 产权性质 商住两用"的挂牌页被当成房价，一间房 17183 元，两人全程 19811 元）。
+PROPERTY_RE = re.compile(r"平方米|平米|产权|房源|楼盘|首付|二手房")
+# 单价的可信上限：门票、每晚房价高过它就不是这个口径的价（挂牌单价、团费、年卡……）。
+# 证据照留，match_status 记 ambiguous，不进 known_total。
+PLAUSIBLE_MAX = {"attraction": 1000, "hotel": 5000}
 
 
 def _fact_ambiguous(kind: str, text: str, alias: str, value: int) -> bool:
@@ -119,6 +125,13 @@ def _free_fact(name: str, kind: str, text: str) -> dict[str, Any] | None:
     return None
 
 
+def _status(kind: str, text: str, alias: str, fact: dict[str, Any]) -> str:
+    """证据能不能入账：超出可信上限、或价格自己的上下文带服务词，都只算 ambiguous。"""
+    if fact["value"] > PLAUSIBLE_MAX.get(kind, float("inf")):
+        return "ambiguous"
+    return "ambiguous" if _fact_ambiguous(kind, text, alias, fact["value"]) else "matched"
+
+
 def _page_fact(name: str, kind: str, page: dict) -> dict[str, Any] | None:
     """单页取价：返回 fact（含 match_status），没有可归属价格返回 None。
 
@@ -126,6 +139,7 @@ def _page_fact(name: str, kind: str, page: dict) -> dict[str, Any] | None:
     ③ 整页兜底——页面聚焦该实体（标题命中或短文）且带对应费用口径词时才认。
     页面主题是校内/园内收费设施（游泳池月票等）时整页跳过：那不是景点门票
     （武汉大学实测：游泳池"本校学生200元/人/月"隔着标点被当成门票价）。
+    房产挂牌页同理，不是酒店房价。
     """
     text = clean_snippet(page_text(page))
     if not entity_matches(name, text):
@@ -133,11 +147,13 @@ def _page_fact(name: str, kind: str, page: dict) -> dict[str, Any] | None:
     title = str(page.get("title") or "")
     if kind == "attraction" and FACILITY_RE.search(title):
         return None
+    if kind == "hotel" and PROPERTY_RE.search(text):
+        return None
     aliases = _entity_aliases(name)
     fact = _price_near_entity(name, kind, text)
     if fact:
         alias = next((a for a in aliases if a in text), "")
-        fact["match_status"] = "ambiguous" if _fact_ambiguous(kind, text, alias, fact["value"]) else "matched"
+        fact["match_status"] = _status(kind, text, alias, fact)
         return fact
     free = _free_fact(name, kind, text)
     if free:
@@ -171,8 +187,7 @@ def _page_fact(name: str, kind: str, page: dict) -> dict[str, Any] | None:
             fact = {"value": 0, "scope": "person", "text": text[:200]}
         else:
             return None
-    fact["match_status"] = ("ambiguous" if _fact_ambiguous(kind, text, "", fact["value"])
-                            else "matched")
+    fact["match_status"] = _status(kind, text, "", fact)
     return fact
 
 
@@ -309,6 +324,9 @@ def _price_near_entity(name: str, kind: str, text: str) -> dict[str, Any] | None
         # ② 实体名 + 至多 12 字连接 + 价格数字（"明孝陵：70元"、"台城段30元"）。
         #    连接段里出现收费设施词（游泳池/停车…）说明这是设施价不是门票，跳过该命中继续找。
         #    数字前不能是区间连接符（"51-829元"里的 829 不是单价）或更大数字的尾巴。
+        #    连接段跨过右括号，价就属于括号后面的另一项：软文"…苏州博物馆免-费)、餐饮约240元"
+        #    里的 240 是餐饮费，被当成本馆门票，两人多算 480 元（2026-12-19 苏州实测）。
+        #    连接段末尾是别的费用类别（"餐饮约""住宿共"）同理。
         pat = re.compile(re.escape(alias) + r"(?P<gap>[^。；\n]{0,12}?)"
                          r"(?<![\d.．\-~—至到])(?P<value>\d+(?:\.\d+)?)\s*(?:元|¥)")
         pos = 0
@@ -316,10 +334,19 @@ def _price_near_entity(name: str, kind: str, text: str) -> dict[str, Any] | None
             m = pat.search(text, pos)
             if not m:
                 break
-            if not FACILITY_RE.search(m.group("gap")):
+            gap = m.group("gap")
+            if (not FACILITY_RE.search(gap) and not OTHER_COST_RE[kind].search(gap)
+                    and not re.search(r"[)）]", gap)):
                 return _mk(m.group("value"), kind, text)
             pos = m.end()
     return None
+
+
+# 连接段末尾的费用类别词：这个价是那一项的费用，不是本实体这类费用。
+OTHER_COST_RE = {
+    "attraction": re.compile(r"(?:餐饮|住宿|交通|车费|导游|保险|购物|团费|机票)[约共大概]*$"),
+    "hotel": re.compile(r"(?:餐饮|交通|门票|车费|导游|保险|购物|团费)[约共大概]*$"),
+}
 
 
 def _mk(value: str, kind: str, text: str) -> dict[str, Any]:
@@ -341,6 +368,6 @@ def _entity_aliases(name: str) -> list[str]:
     if len(core) >= 3:
         aliases.add(core)
     proper = PROPER_PREFIX_RE.sub("", core).strip()
-    if len(proper) >= 2:
+    if len(proper) >= 2 and proper != core:
         aliases.add(proper)
     return sorted((a for a in aliases if len(a) >= 2), key=len, reverse=True)

@@ -15,10 +15,11 @@ from typing import Any
 from .assemble import build_plan_json, extract_json, planning_budget_limits
 from .audit import minutes
 from .evidence import extract_intercity_evidence, extract_price_evidence
-from .experts import (CURATOR_PROMPT, curator_view, deterministic_day_items,
-                      hospitality_for_day, parse_curation, preference_coverage, repair_day_hospitality)
-from .external import POI_SHOW_FIELDS, collect_pois, resolve_ref
-from .geo import km_between
+from .experts import (CURATOR_PROMPT, NEARBY_HOTEL_KM, NEARBY_MEAL_KM, curator_view,
+                      deterministic_day_items, hospitality_for_day, parse_curation,
+                      preference_coverage, repair_day_hospitality)
+from .external import LODGING_TYPECODE, NEARBY_RADIUS_M, POI_SHOW_FIELDS, collect_pois, resolve_ref
+from .geo import km_between, lodging_center
 from .legs import leg_index
 from .llm import llm
 from .introductions import collect_wiki_sources, generate_introductions
@@ -100,7 +101,8 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
     if intercity:
         warnings += rail.notes(outbound)
     groups = []
-    extra_calls = []
+    extra_calls: list[tuple[str, dict]] = []
+    wanted: dict[tuple[str, str], dict] = {}
     total_days = len(suggestion["days"])
 
     def day_entry(index: int, names: list[str]) -> str | None:
@@ -115,20 +117,55 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
         shape = arrival["shape"] if (arrival and index == 0) else None
         return {k: v for k, v in hospitality.items() if shape is None or shape.get(k, True)}
 
+    # 核价（已选景点 + 每晚一家酒店）排在就近补查之后、跟它共用 max_external：先算出要给它留多少，
+    # 就近补查只能在剩下的额度里发，不能把门票核价挤掉。
+    sights = list(dict.fromkeys(n for d in suggestion["days"] for n in d["names"] if n in ext["pois"]))
+    pricing_reserve = len(sights) + max(0, total_days - 1)
+
+    def nearby(day_no: int, types: str, center: dict | None) -> None:
+        """围绕锚点补一次类型周边搜（至多 8 条）。全城检索的餐饮扎堆在市中心：12-08 四城
+        台账里餐饮只有 10 家左右，武汉两餐离当天景点 8.4 km。以前只在"一家都没有"时才搜，
+        候选都在几公里外就没人管。同一个中心、同一类型只搜一次。"""
+        key = (types, center["coord"] if center else "")
+        if center and key not in wanted:
+            extra_calls.append(("get_amap_poi_search", {
+                "types": types, "location": center["coord"], "radius": NEARBY_RADIUS_M,
+                "offset": 8, "show_fields": POI_SHOW_FIELDS}))
+            wanted[key] = {"day": day_no, "types": types, "location": center["coord"]}
+
+    def too_far(poi: dict | None, anchors: list[dict], limit_km: float) -> bool:
+        return not poi or min(km_between(poi, a) for a in anchors) > limit_km
+
     for index, day in enumerate(suggestion["days"]):
         names = day["names"]
+        entry = day_entry(index, names)
         hospitality = fit_shape(index, hospitality_for_day(
-            names, ext["pois"], km_between, entry=day_entry(index, names)))
-        # 全程只有全城候选时，围绕当日末站补一次有限周边搜；不重复全城扫店。
-        if names and (not hospitality["lunch"] or not hospitality["dinner"]
-                      or (index < total_days - 1 and not hospitality["hotel"])):
-            anchor = ext["pois"][names[-1]]
-            extra_calls.append(("get_amap_poi_search", {
-                "types": "050000|100000", "location": anchor["coord"], "radius": 2000,
-                "offset": 8, "show_fields": POI_SHOW_FIELDS}))
-    remaining = max(0, max_external - ext["external_count"]) if max_external else len(extra_calls)
-    if extra_calls and remaining:
-        results = run_calls(extra_calls[:remaining], quiet)
+            names, ext["pois"], km_between, entry=entry))
+        if not names:
+            continue
+        anchors = [ext["pois"][n] for n in names] + ([ext["pois"][entry]] if entry else [])
+        center = {"coord": lodging_center(ext["pois"], names)}      # 当天景点的中心点
+        for slot in ("lunch", "dinner"):
+            if slot in hospitality and too_far(ext["pois"].get(hospitality[slot] or ""),
+                                               anchors, NEARBY_MEAL_KM):
+                nearby(day["day"], "050000", center)
+        # 住宿按"当天末站 → 酒店 → 次日首站"的绕行判断，围绕次日首站搜（第二天是从酒店出发的）
+        if index < total_days - 1:
+            hotel = ext["pois"].get(hospitality.get("hotel") or "")
+            following = suggestion["days"][index + 1]["names"]
+            detour = (km_between(ext["pois"][names[-1]], hotel) + km_between(hotel, ext["pois"][following[0]])
+                      if hotel and following else None)
+            if detour is None or detour > NEARBY_HOTEL_KM:
+                nearby(day["day"], LODGING_TYPECODE,
+                       ext["pois"][following[0]] if following else ext["pois"][names[-1]])
+    room = (max(0, max_external - ext["external_count"] - pricing_reserve)
+            if max_external else len(extra_calls))
+    extra_calls = extra_calls[:room]
+    # 落产物的是真正发出去的那几条；额度不够没发的不能记成"查过"。
+    nearby_log = [row for key, row in wanted.items()
+                  if any(a.get("types") == key[0] and a.get("location") == key[1] for _t, a in extra_calls)]
+    if extra_calls:
+        results = run_calls(extra_calls, quiet)
         ext["results"] += results
         ext["external_count"] += len(results)
         collect_pois(results, ext["pois"], city)
@@ -166,7 +203,8 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
         if direction == "outbound":
             rail.apply_rail(item, outbound)
     warnings += correct_item_types(groups, ext["pois"])
-    repairs = repair_opening(groups, ext["pois"], core_food_preferences=needs.get("core_food_preferences") or [])
+    repairs = repair_opening(groups, ext["pois"], core_food_preferences=needs.get("core_food_preferences") or [],
+                             notes=warnings)
     repairs += repair_day_hospitality(groups, ext["pois"], needs.get("core_food_preferences") or [])
     for x in suggestion.get("insufficient_days", []):
         late = "首日到达较晚，" if x.get("reason") == "late_arrival" else ""
@@ -280,6 +318,8 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
     plan["sources"]["routing"] = {k: v for k, v in suggestion.items() if k != "days"}
     plan["sources"]["planning_budget"] = planning_budget
     plan["sources"]["leg_topup"] = {"requested": len(topup) + len(hub_calls), "truncated": truncated_legs}
+    # 就近补查发了哪些、围绕哪个点：判断"为什么选了这家店"直接看它，不靠重跑。
+    plan["sources"]["nearby_searches"] = nearby_log
     for day in plan.get("days", []):
         for item in day["timeline"]:
             if item["type"] == "attraction":

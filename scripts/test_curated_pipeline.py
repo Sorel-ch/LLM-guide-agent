@@ -583,6 +583,15 @@ def test_requirement_structure_and_preferences():
     exhausted = [it for it in cap_groups[0]["items"] if it.get("tip") == "leg_budget_exhausted"]
     assert [it["name"] for it in exhausted] == ["P10→P11", "P11→P12"]
     assert all(it["path_status"] == "missing" for it in exhausted)
+    # 三日题（2/3/2 个景点，每天两餐，非末日再住一晚）有 12 对相邻路段：固定上限 10 必截两条
+    # （12-08 杭州实测截的就是末日的两条）；上限随天数走之后一条不截。
+    names3 = ["景A", "午1", "景B", "晚1", "住1", "景C", "午2", "景D", "景E", "晚2", "住2", "景F", "午3", "景G", "晚3"]
+    table3 = {n: poi("风景名胜", 121.0 + i / 100, 31.0) for i, n in enumerate(names3)}
+    three = [{"day": day_no, "items": [{"name": n, "type": "attraction"} for n in names3[lo:hi]]}
+             for day_no, lo, hi in ((1, 0, 5), (2, 5, 11), (3, 11, 15))]
+    calls, truncated = adjacent_leg_requests(three, table3, None, "杭州")
+    assert len(calls) == 12 and truncated == []
+    assert len(adjacent_leg_requests(three, table3, None, "杭州", cap=10)[1]) == 2
     from planning.assemble import weather_rows
     ext = {"results": [("get_amap_weather", {}, {"ok": True, "data": {"forecasts": [
         {"reporttime": "2026-12-08", "casts": [{"date": "2026-12-08", "dayweather": "晴",
@@ -630,6 +639,150 @@ def test_introductions_and_schedule():
     assert day["items"][2]["start_time"] == "11:30" and day["items"][3]["start_time"] == "17:00"
 
 
+def test_wiki_sights_read_full_city_page():
+    """取词读城市页全文：景点表排在维基百科长文后面，注入块里看不到（2026-12-19 四城取词全空）。"""
+    import planning.external as ext_mod
+    from planning.external import gather_external, plan_wave1
+    from planning.wikilib import wiki_sights
+    prose = "## 背景\n" + "苏州市位于江苏省东南部。" * 400      # 远超首屏注入的约 4200 字
+    table = ("| see | 苏州北站 | 缺 | - | - | - | 苏州北站是京沪高速铁路上的车站。 |\n"
+             "| see | 虎丘 | - | - | - | - | 虎丘有斜塔。 |\n"
+             "| buy | 观前街 | 缺 | - | - | - | - |\n"
+             "| do | 苏州博物馆 | 缺 | - | - | - | 该馆位于拙政园西侧。 |\n")
+    bundle = f"### wiki/cities/苏州.md（city，valid_until=2027-01-01）\n{prose[:4200]}\n"
+    full = lambda paths: {"data": {"pages": [{"meta": {"path": paths[0]}, "content": prose + table}]}}
+    missing = lambda paths: {"data": {"pages": [
+        {"meta": {"path": paths[0], "error": "NOT_FOUND"}, "content": ""}]}}
+    needs = {"destination_city": "苏州"}
+    # 车站行不取词（站名有专门检索）；注入块里一行表都看不到，照样从全文取到。
+    assert wiki_sights(bundle, needs, 5, read_pages=full) == ["虎丘", "苏州博物馆"]
+    # 库里没有这一页才退回注入块：块被截断，取不到；块里有表就能取到。
+    assert wiki_sights(bundle, needs, 5, read_pages=missing) == []
+    short = f"### wiki/cities/苏州.md（city）\n{table}"
+    assert wiki_sights(short, needs, 5, read_pages=missing) == ["虎丘", "苏州博物馆"]
+
+    saved_sights, saved_run = ext_mod.wiki_sights, ext_mod.run_calls
+    try:
+        ext_mod.wiki_sights = lambda *a, **k: []
+        # 同一个检索词只发一次："火锅"既是核心饮食词又是主题，成都实测发了两次"成都火锅"。
+        calls = plan_wave1({"destination_city": "成都", "days": 3, "themes": ["火锅", "美食"],
+                            "core_food_preferences": ["火锅"]}, "", 32)
+        keywords = [a["keywords"] for tool, a in calls if tool == "get_amap_poi_search"]
+        assert keywords.count("成都火锅") == 1 and len(keywords) == len(set(keywords))
+
+        def fake_run(sent, quiet):
+            out = []
+            for tool, args in sent:
+                if tool == "get_amap_poi_search":
+                    out.append((tool, args, {"ok": True, "data": {"pois": [
+                        {"name": f'{args.get("keywords") or args.get("types")}{i}', "location": f"121.{i},31.0",
+                         "adcode": "510100", "type": "风景名胜", "typecode": "110101"} for i in range(3)]}}))
+                else:
+                    out.append((tool, args, {"ok": False}))
+            return out
+
+        ext_mod.run_calls = fake_run
+        needs = {"destination_city": "成都", "days": 3, "themes": ["美食"]}
+        plain = gather_external(needs, "", 32, True)
+        # 主干路段给后面的核价与就近补查让路；额度用尽是 0 条，不是 pick_legs 的"不限"；不限额度照旧全铺。
+        assert len(gather_external(needs, "", 32, True, reserve=17)["legs"]) < len(plain["legs"])
+        assert gather_external(needs, "", 32, True, reserve=40)["legs"] == []
+        assert gather_external(needs, "", 0, True)["legs"]
+    finally:
+        ext_mod.wiki_sights, ext_mod.run_calls = saved_sights, saved_run
+
+
+def test_hospitality_slot_and_repair_cap():
+    """选餐先看这个时段营不营业；营业替换有距离上限，换不到就保留并如实提示。"""
+    table = {
+        "景点": poi("风景名胜", 121.0, 31.0),
+        "只做晚饭": poi("餐饮服务", 121.0005, 31.0, 80, "16:30-22:00"),   # 离景点最近，但中午不开门
+        "只做午饭": poi("餐饮服务", 121.002, 31.0, 40, "11:00-14:00"),
+        "全天营业": poi("餐饮服务", 121.01, 31.0, 60),
+    }
+    chosen = hospitality_for_day(["景点"], table, km_between)
+    assert chosen["lunch"] == "只做午饭" and chosen["dinner"] == "只做晚饭"
+    # 没有营业信息的照旧可选；这个时段营业的一家都没有时才放开营业时间。
+    only = {k: v for k, v in table.items() if k in ("景点", "只做晚饭", "全天营业")}
+    assert hospitality_for_day(["景点"], only, km_between)["lunch"] == "全天营业"
+    assert hospitality_for_day(["景点"], {k: table[k] for k in ("景点", "只做晚饭")}, km_between)["lunch"] == "只做晚饭"
+    # 冷饮店、咖啡厅不当正餐（2026-12-19 武汉实测：蜜雪冰城成了午餐、咖啡厅成了晚餐）：
+    # 离景点再近、人均再低也不选，正餐馆远一点也选它；正餐类一家不剩时这一餐宁可直接空着。
+    drinks = {**{k: table[k] for k in ("景点",)},
+              "奶茶店": poi("餐饮服务;冷饮店;冷饮店", 121.0001, 31.0, 8, "09:00-24:00"),
+              "咖啡厅": poi("餐饮服务;咖啡厅;咖啡厅", 121.0002, 31.0, 42, "10:00-18:00"),
+              "热干面店": poi("餐饮服务;小吃快餐店;小吃快餐店", 121.02, 31.0, 12, None)}
+    picked = hospitality_for_day(["景点"], drinks, km_between)
+    assert picked["lunch"] == "热干面店" and picked["dinner"] is None      # 只有一家正餐：晚餐不重复排同一家，也不拿饮品店凑
+    none = hospitality_for_day(["景点"], {k: drinks[k] for k in ("景点", "奶茶店", "咖啡厅")}, km_between)
+    assert none == {"lunch": None, "dinner": None, "hotel": None}
+    # 先分远近、再比有没有价：旁边的馆子还没核到人均，也该排在 5.7 公里外一家人均 8 元的店前面
+    # （12-19 武汉实测：凌波门旁搜到了馆子，晚餐却排到江对岸）。
+    mixed = {"景点": table["景点"],
+             "远处有价": poi("餐饮服务;中餐厅;综合酒楼", 121.06, 31.0, 8, "09:00-21:00"),
+             "近处无价甲": poi("餐饮服务;中餐厅;综合酒楼", 121.004, 31.0, None, "10:00-22:00"),
+             "近处无价乙": poi("餐饮服务;中餐厅;综合酒楼", 121.0045, 31.0, None, "10:00-22:00")}
+    ranked = hospitality_for_day(["景点"], mixed, km_between)
+    assert ranked["lunch"] == "近处无价甲" and ranked["dinner"] == "近处无价乙"
+    same_side = {**mixed, "近处有价": poi("餐饮服务;中餐厅;综合酒楼", 121.006, 31.0, 30, "10:00-22:00")}
+    assert hospitality_for_day(["景点"], same_side, km_between)["lunch"] == "近处有价"      # 同一档里有价的在前
+    # 营业替换同样不换成饮品店。
+    late = [{"day": 1, "items": [
+        {"name": "景点", "type": "attraction", "start_time": "09:00", "end_time": "10:30"},
+        {"name": "只做晚饭", "type": "meal", "start_time": "11:30", "end_time": "12:30"}]}]
+    late_notes: list[str] = []
+    assert repair_opening(late, {**{k: drinks[k] for k in ("景点", "奶茶店")}, "只做晚饭": table["只做晚饭"]},
+                          notes=late_notes) == []
+    assert late[0]["items"][1]["name"] == "只做晚饭" and late_notes
+    conflict = [{"day": 1, "items": [
+        {"name": "景点", "type": "attraction", "start_time": "14:00", "end_time": "15:30"},
+        {"name": "只做午饭", "type": "meal", "start_time": "17:00", "end_time": "18:00"}]}]
+    base = {k: table[k] for k in ("景点", "只做午饭")}
+    notes: list[str] = []
+    assert repair_opening(conflict, {**base, "远处全天": poi("餐饮服务", 121.12, 31.0, 50, "00:00-24:00")}, notes=notes) == []
+    assert conflict[0]["items"][1]["name"] == "只做午饭" and len(notes) == 1 and "保留原安排" in notes[0]
+    assert repair_opening(conflict, {**base, "近处全天": poi("餐饮服务", 121.004, 31.0, 50, "00:00-24:00")})
+    assert conflict[0]["items"][1]["name"] == "近处全天"
+
+
+def test_orchestrator_nearby_search():
+    """餐宿离当天景点太远时，围绕当天片区补一次餐饮周边搜；够近、或额度被核价占满时不发。"""
+    import planning.orchestrator as orch
+    from planning.experts import CURATOR_PROMPT
+    assert "每天选 3 个" in CURATOR_PROMPT      # 策展 prompt 写明数量：成都实测只选了 4 个，上限是 9
+    sights = {"动漫馆": poi("科教文化", 121.0, 31.0), "老街": poi("风景名胜", 121.01, 31.01)}
+    far = {**sights, "远处的餐厅": poi("餐饮服务", 121.08, 31.08, 60)}
+    near = {**sights, "近处餐厅": poi("餐饮服务", 121.011, 31.011, 60),
+            "近处小馆": poi("餐饮服务", 121.012, 31.012, 60)}
+    sent = []
+
+    def run(needs_pois, external_count=0):
+        sent.clear()
+        ext = {"pois": needs_pois, "adcode": "310100", "results": [], "legs": [],
+               "external_count": external_count}
+        return run_curated_plan(needs={"destination_city": "上海", "days": 1, "themes": ["动漫"],
+                                       "budget_yuan": 500}, question="测试", ext=ext, pages=[],
+                                start_date="2026-11-20", thinking="off", quiet=True,
+                                max_external=32, mark=lambda _: None)
+
+    saved = (orch.llm, orch.run_calls, orch.collect_wiki_sources)
+    try:
+        orch.llm = lambda *a, **k: {"text": json.dumps({"selected": [
+            {"candidate_id": "动漫馆"}, {"candidate_id": "老街"}]}), "seconds": 0.1}
+        orch.run_calls = lambda calls, quiet: (sent.extend(calls) or [])
+        orch.collect_wiki_sources = lambda *a, **k: {}
+        log = run(far)["sources"]["nearby_searches"]
+        # 午餐选不到近处、晚餐没有候选，同一天同一个中心点：只搜一次，中心是当天两个景点里的中心点。
+        assert [(x["day"], x["types"]) for x in log] == [(1, "050000")]
+        assert log[0]["location"] in ("121.0,31.0", "121.01,31.01")
+        assert len([c for c in sent if c[1].get("types") == "050000"]) == 1
+        assert run(near)["sources"]["nearby_searches"] == []
+        # 额度要先留给核价（2 个景点）：32 只剩 1 格时，再远也不发周边搜。
+        assert run(far, external_count=31)["sources"]["nearby_searches"] == []
+    finally:
+        orch.llm, orch.run_calls, orch.collect_wiki_sources = saved
+
+
 if __name__ == "__main__":
     test_selection()
     test_orchestrator()
@@ -637,7 +790,10 @@ if __name__ == "__main__":
     test_cross_city_matching()
     test_requirement_structure_and_preferences()
     test_introductions_and_schedule()
+    test_wiki_sights_read_full_city_page()
+    test_hospitality_slot_and_repair_cap()
+    test_orchestrator_nearby_search()
     test_rail_intercity_pricing()
     test_rail_selection_rules()
     test_rail_day_shaping()
-    print("9 组策展、城际排程与景点介绍测试通过")
+    print("12 组策展、城际排程与景点介绍测试通过")

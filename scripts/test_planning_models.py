@@ -224,6 +224,31 @@ def test_qianfan_price_attribution():
     r = extract_price_evidence("某青年旅舍", "hotel", pages("某青年旅舍 成都 每晚 房价",
         {"title": "某青年旅舍", "snippet": "某青年旅舍 恭喜您获得 10 元红包 入住 1晚 退房"}))
     assert r.get("value") is None or r["match_status"] == "ambiguous", r
+    # 2026-12-19 苏州实测（.cache/plans/2026-12-19T15-39-50_苏州.json 的证据原文）：旅行社软文里
+    # "…留园45元、苏州博物馆免-费)、餐饮约240元"。连接段跨过右括号，240 元的餐饮费被当成
+    # 苏州博物馆(本馆)的门票，两人多算 480 元；"免-费"是软文拆字，免费没认出来。
+    soft = {"title": "苏州旅游攻略三日游最佳路线,拙政园与平江路之外,仅有这些景点是玩不尽兴的?",
+            "snippet": "参考价：苏州旅游攻略三日游最佳路线,拙政园与平江路之外,仅有这些景点是玩不尽兴的? ——人均860元玩透姑苏的省心路线 十二月去苏州,三天两晚人均花费860元,这笔账我算得明明白白:住宿两晚共340元(平江路附近民宿,提前订有折扣)、门票约200元(拙政园70元、虎丘60元、留园45元、苏州博物馆免-费)、餐饮约240元(含两顿正餐和若干小吃)、市内交通加往返高铁接驳约80元。"}
+    r = extract_price_evidence("苏州博物馆(本馆)", "attraction",
+                               pages("苏州 苏州博物馆(本馆) 门票 官方 价格", soft))
+    assert r["match_status"] == "matched" and r["value"] == 0, r
+    # 同一页上各紧邻各的价，不受影响。
+    priced = [extract_price_evidence(n, "attraction", pages(f"苏州 {n} 门票 官方 价格", soft))["value"]
+              for n in ("拙政园", "虎丘", "留园")]
+    assert priced == [70, 60, 45], priced
+    # 类别词剥完只剩城市名时不当别名："苏州博物馆"不能拿"苏州"去认"苏州,…人均860元"。
+    from planning.evidence import _entity_aliases
+    assert "苏州" not in _entity_aliases("苏州博物馆(本馆)")
+    # 2026-12-19 武汉实测：房产挂牌页"滨湖大厦|…133.91平方米 房源信息 产权性质"被当成房价，
+    # 一间房 17183 元，两人全程 19811 元。挂牌页整页跳过；高过可信上限的价保留证据但不入账。
+    r = extract_price_evidence("滨湖大厦", "hotel", pages("滨湖大厦 武汉 每晚 房价",
+        {"title": "滨湖大厦|环湖北道1号3室2厅1卫133.91平方米",
+         "snippet": "滨湖大厦|环湖北道1号3室2厅1卫133.91平方米 足不出户 专家讲解 房源信息 交易信息 "
+                    "产权性质 商住两用 物业类型 普通住宅 参考均价17183元/平米"}))
+    assert r.get("value") is None or r["match_status"] != "matched", r
+    r = extract_price_evidence("某大酒店", "hotel", pages("某大酒店 武汉 每晚 房价",
+        {"title": "某大酒店", "snippet": "某大酒店 豪华套房每晚8888元"}))
+    assert r["value"] == 8888 and r["match_status"] == "ambiguous", r
 
 
 def test_evidence_snippet_key():

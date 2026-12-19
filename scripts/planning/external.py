@@ -27,6 +27,8 @@ POI_SHOW_FIELDS = "business,photos"   # 前端卡片要 rating/opentime/photo
 LODGING_TYPECODE = "100000"           # 高德分类编码：住宿服务
 LODGING_RADIUS_M = 4000               # 住宿周边搜半径：一天走到的范围
 LODGING_KEEP = 5                      # 台账里最多留几条住宿行（按离游览区最近排）
+# 餐宿就近补查的半径：围绕当天景点的中心点找 2 km 内的餐饮/住宿（B2 的全城检索拿不到这一片）
+NEARBY_RADIUS_M = 2000
 # 高德把停业状态直接写进名字里（上海实测 `老城隍庙小吃广场(豫园路店)(暂停营业)`）。
 # 这种条目进了台账就会被排进午餐——而且那次还 day1、day3 各排了一次。
 # 在 collect_pois 就拦掉：台账是候选池，池子里不该有关门的店。
@@ -117,6 +119,9 @@ def clean_snippet(text: str) -> str:
     t = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", str(text or ""))
     t = re.sub(r"\[[^\]]*\]\([^)]*\)", " ", t)
     t = re.sub(r"https?://\S+", " ", t)
+    # 软文为躲审查把词拆开（"免-费""门-票"）：汉字之间的连字符去掉，否则"绑定免费"认不出它
+    # （2026-12-19 苏州：页内写着"苏州博物馆免-费"，免费没认出来，倒是把后面的餐饮费当成了门票）。
+    t = re.sub(r"(?<=[\u4e00-\u9fff])[-\u2010\u2011\u2012\u2013\u2014]+(?=[\u4e00-\u9fff])", "", t)
     return re.sub(r"\s+", " ", t).strip()
 
 
@@ -179,14 +184,22 @@ def plan_wave1(needs: dict, wiki_text: str, max_external: int) -> list[tuple[str
     need_ticket = bool(needs.get("intercity") or needs.get("need_intercity_ticket"))
 
     calls: list[tuple[str, dict]] = []
+
+    def add_poi(keywords: str, offset: int) -> None:
+        # 同一个检索词只发一次：核心饮食原词会同时进 themes（"火锅"既是偏好又是主题），
+        # 成都实测发了两次"成都火锅"，白占一格额度。
+        if any(t == "get_amap_poi_search" and a["keywords"] == keywords for t, a in calls):
+            return
+        calls.append(poi_call(keywords, city, offset))
+
     # 必去点与主题各放宽到 3 个：只检索前两个时，用户写"想看 A、B、C"里的 C
     # 从来没进过台账，卡片上就没有坐标、照片和开放时间。
     for kw in (needs.get("must_visit") or [])[:3]:
-        calls.append(poi_call(kw if city in kw else f"{city}{kw}", city, 3))
-    calls.append(poi_call(f"{city}站", city, 4))
+        add_poi(kw if city in kw else f"{city}{kw}", 3)
+    add_poi(f"{city}站", 4)
     # 只搜 `{city}站` 拿到的是普速站（成都那次连"成都站(建设中)"都进来了），
     # 高铁到达站基本都叫 `{city}东站/南站/北站`，单独补一次检索。
-    calls.append(poi_call(f"{city}高铁站", city, 4))
+    add_poi(f"{city}高铁站", 4)
     # 出发地**不再检索坐标**：城际段降级成纯信息条（下面那条网页搜索给车次与票价），
     # 地图上不含起点；跨城 direction 腿只给得出"地铁1号线>5号线…169 分"这种
     # 数值真但不能当城际用的方案（模型照它编过高铁车次）。
@@ -194,21 +207,21 @@ def plan_wave1(needs: dict, wiki_text: str, max_external: int) -> list[tuple[str
     sight_limit = min(7, 3 + 2 * max(0, int(_num(needs.get("days")) or 1) - 1))
     for name in wiki_sights(wiki_text, needs, limit=sight_limit):
         if not any(name in c[1]["keywords"] or c[1]["keywords"] in name for c in calls):
-            calls.append(poi_call(name, city, 3))
+            add_poi(name, 3)
     # 住宿要排在主题词之前：台账渲染有行数上限，`{city}美食` 一次就吃掉 8 行，
     # 排在它后面的酒店检索就整批进不了模型视野（成都实测：上下文里 0 条住宿服务）。
     if (_num(needs.get("days")) or 1) >= 2:
-        calls.append(poi_call(f"{city}酒店", city, 5))
+        add_poi(f"{city}酒店", 5)
     # 核心饮食原词有独立检索位，不能被泛化的“美食/景点”查询挤掉。
     for preference in (needs.get("core_food_preferences") or [])[:3]:
-        calls.append(poi_call(f"{city}{preference}", city, 8))
+        add_poi(f"{city}{preference}", 8)
     for th in (needs.get("themes") or [])[:3]:
-        calls.append(poi_call(f"{city}{th}", city, 5))
+        add_poi(f"{city}{th}", 5)
     # 题目没点"美食"也得有餐厅可写：prompt 要求餐饮这一类必须出现，没有台账条目撑着，
     # 模型就凭空编一个名字，回查不到坐标与人均（成都那次两天都写"成都美食汇"）。
     if not any(re.search(r"[食餐吃菜味]", str(th)) for th in (needs.get("themes") or [])):
-        calls.append(poi_call(f"{city}餐厅", city, 5))
-    calls.append(poi_call(f"{city}景点", city, 10))
+        add_poi(f"{city}餐厅", 5)
+    add_poi(f"{city}景点", 10)
     search_calls = ([("qianfan_web_search",
                       {"q": f"{origin_city or city}到{city} {needs.get('date') or ''} 高铁 二等座 票价", "size": 5}),
                      ("qianfan_web_search",
@@ -220,10 +233,12 @@ def plan_wave1(needs: dict, wiki_text: str, max_external: int) -> list[tuple[str
 
 
 def gather_external(needs: dict, wiki_text: str, max_external: int, quiet: bool,
-                    facts: list[str] | None = None) -> dict:
+                    facts: list[str] | None = None, reserve: int = 0) -> dict:
     """POI 与网页搜索同一波并发，网页摘要也参与选枢纽。
     天气与路段仍排在 POI 之后，那是坐标依赖，不是顺序约束。
     max_external<=0 表示不限；>0 时只按截断顺序砍 POI。
+    reserve 是给后面阶段留出的额度（从路段预算里扣）：curated 的核价与餐宿就近补查
+    跟 B2 共用 max_external 这一份。
 
     取数面按 themes 与 must_visit 全量铺开：只搜 `{city}景点` 时，题目里的"美食"根本没进检索，
     模型最后那句"绍兴菜午餐"就是凭空写的（成都那次实测：9 次调用里 0 次查过餐厅）。
@@ -257,8 +272,13 @@ def gather_external(needs: dict, wiki_text: str, max_external: int, quiet: bool,
                            "show_fields": POI_SHOW_FIELDS}))
     # web 入口传的 max_external 得真的兜住总量：
     # 绍兴一日游实测，只截 POI 的话路段会铺到 15 条，23+7=30 次把软上限穿过去。
-    leg_budget = max(0, max_external - len(wave1) - len(wave2)) if max_external and max_external > 0 else 0
-    legs = pick_legs(needs, pois, leg_budget, adcode, hints)
+    # wiki 取词恢复后 wave1 多了 2~7 次 POI 检索：不留 reserve 的话，三日题的主干路段
+    # 会把后面的核价挤到只剩三四次（成都 wave1 15 次 + 天气住宿 2 次 + 路段 10 次）。
+    # 额度用尽就是 0 条——pick_legs 把 budget<=0 当"不限"，0 不能直接传给它。
+    capped = bool(max_external and max_external > 0)
+    leg_budget = max(0, max_external - len(wave1) - len(wave2) - reserve) if capped else 0
+    legs = (pick_legs(needs, pois, leg_budget, adcode, hints)
+            if not capped or leg_budget > 0 else [])
     for a_name, b_name, mode in legs:
         a, b = pois[a_name], pois[b_name]
         # city1/city2 只认 adcode（传城市名 INVALID_PARAMS，实测），端点没有就退回本市 adcode。

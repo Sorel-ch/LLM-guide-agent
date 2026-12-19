@@ -11,7 +11,15 @@ from .external import resolve_ref
 from .geo import km_between, _num
 
 MAX_PATH_POINTS = 300   # 一条腿的实测折线抽稀到这个点数，够画且不让 JSON 爆掉
-LEG_TOPUP_CAP = 10      # 终稿补腿的条数上限：direction 是个人 key 日配额 5000 的便宜接口
+LEG_TOPUP_CAP = 10      # legacy 对照路径的补腿条数上限：direction 是个人 key 日配额 5000 的便宜接口
+STOPS_PER_DAY_MAX = 6   # 每天最多的停留点：3 个景点 + 2 餐 + 1 住宿
+
+
+def leg_topup_cap(days: int) -> int:
+    """curated 的补腿上限随天数走。固定 10 条罩不住三日题：每天 2 个景点加两餐、非末日再住一晚，
+    相邻对至少 11 条（2/3/2 是 12 条）——12-08 四城武汉截了 1 条、杭州截了 2 条，全落在第三天，
+    于是三日题不可能 degraded=false。下限仍是 LEG_TOPUP_CAP，单日两日题的行为不变。"""
+    return max(LEG_TOPUP_CAP, (STOPS_PER_DAY_MAX - 1) * max(1, days) + 2)
 
 
 def leg_index(ext: dict) -> list[dict]:

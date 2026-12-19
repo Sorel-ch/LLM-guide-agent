@@ -22,15 +22,16 @@ from .external import POI_SHOW_FIELDS, collect_pois
 from .geo import (BALANCE_MAX_KM, SIGHTS_MAX_PER_DAY, SIGHTS_MIN_PER_DAY, km_between,
                   open_path, path_km)
 from .legs import leg_index
-from .schedule import (DAY_START_MIN, HUB_FALLBACK_MIN, LUNCH_OPEN_MIN, MEAL_MIN,
-                       RAIL_BOARD_BUFFER_MIN, SIGHT_MIN, hhmm,
+from .schedule import (DAY_START_MIN, DINNER_LAST_MIN, HUB_FALLBACK_MIN, LUNCH_LAST_MIN,
+                       LUNCH_OPEN_MIN, MEAL_MIN, RAIL_BOARD_BUFFER_MIN, SIGHT_MIN, hhmm,
                        hub_leg_requests, is_rail, measured_leg)
 
 RAIL_HUB_CANDIDATES = 3        # 最多实测几个到站/上车站的接驳
 RAIL_STATION_SEARCHES = 3      # 台账里没有的车站最多补检索几次
 RAIL_STATION_TYPECODE = "150200"   # 高德分类：火车站（含高铁站）。150100 是机场——实测拿它搜"苏州南站"回的是太仓航站楼
-LUNCH_SKIP_MIN = 14 * 60       # 到达日 14:00 之后才开始游览：不再排午餐
-DINNER_SKIP_MIN = 20 * 60      # 20:00 之后到达：连晚餐也不排
+# 到达日过了这个时刻才开始游览，就不再排这一餐；与 experts 选餐的餐次时段是同一组边界
+LUNCH_SKIP_MIN = LUNCH_LAST_MIN
+DINNER_SKIP_MIN = DINNER_LAST_MIN
 SIGHT_DEADLINE_MIN = 18 * 60   # 到达日的景点必须在这个时刻前游完
 TRAIN_KEYS = ("train", "depart", "arrive", "duration", "board_station", "alight_station")
 

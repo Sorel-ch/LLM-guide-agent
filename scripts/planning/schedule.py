@@ -6,13 +6,15 @@ from typing import Any
 
 from .audit import minutes
 from .geo import km_between
-from .legs import LEG_TOPUP_CAP
+from .legs import leg_topup_cap
 
 DAY_START_MIN = 9 * 60        # 约定的游览开始时刻：没有实测到达时从这里起排，有实测到达时只作下限
 RAIL_BOARD_BUFFER_MIN = 30    # 到站后的进站安检+检票：返程班次至少给这么多余量
 HUB_FALLBACK_MIN = 30         # 接驳腿没测到时的固定余量，只兜底——正常路径用实测腿
 LUNCH_OPEN_MIN = 11 * 60 + 30
 DINNER_OPEN_MIN = 17 * 60
+LUNCH_LAST_MIN = 14 * 60      # 午餐最晚的开饭时刻，过了它就当错过这顿（到达日 14:00 后到不排午餐）
+DINNER_LAST_MIN = 20 * 60     # 晚餐同理
 SIGHT_MIN = 90
 MEAL_MIN = 60
 
@@ -32,8 +34,11 @@ def direction_call(a: dict, b: dict, adcode: str | None, city: str) -> tuple[str
 
 
 def adjacent_leg_requests(groups: list[dict[str, Any]], pois: dict[str, dict],
-                          adcode: str | None, city: str) -> tuple[list[tuple[str, dict]], list[dict]]:
-    """返回可补测的唯一相邻对与被上限截断的相邻对，调用方都要落产物。"""
+                          adcode: str | None, city: str,
+                          cap: int | None = None) -> tuple[list[tuple[str, dict]], list[dict]]:
+    """返回可补测的唯一相邻对与被上限截断的相邻对，调用方都要落产物。
+    上限随天数走（`leg_topup_cap`）：固定 10 条会把三日题末日的腿截掉。"""
+    cap = leg_topup_cap(len(groups)) if cap is None else cap
     pairs = []
     for day in groups:
         previous = None
@@ -54,7 +59,7 @@ def adjacent_leg_requests(groups: list[dict[str, Any]], pois: dict[str, dict],
         if key in seen:
             continue
         seen.add(key)
-        if len(unique) < LEG_TOPUP_CAP:
+        if len(unique) < cap:
             unique.append(pair)
         else:
             truncated.append({k: v for k, v in pair.items() if k != "call"})
@@ -70,7 +75,7 @@ def hub_leg_requests(pairs: list[tuple[str, str]], pois: dict[str, dict], adcode
                      city: str, legs: list[dict[str, Any]]) -> list[tuple[str, dict]]:
     """车站与行程首尾条目之间的接驳（"到站→首条本地条目""末站→上车站"），还没实测过的才发。
 
-    不占 LEG_TOPUP_CAP：接驳是首日起排与返程选班的依据，被补腿上限挤掉的话
+    不占补腿上限：接驳是首日起排与返程选班的依据，被补腿上限挤掉的话
     这两处时刻就都得退回估算。"""
     seen = {(l.get("a_coord"), l.get("b_coord"), l.get("mode"))
             for l in legs if l.get("minutes")}

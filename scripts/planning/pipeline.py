@@ -103,7 +103,10 @@ def run_plan(question: str, *, date: str | None = None, needs: dict | None = Non
                 "external_calls": 0, "planned_calls": [{"tool": t, "args": a} for t, a in calls],
                 "seconds": time.perf_counter() - t_start}
 
-    ext = gather_external(needs, wiki_text, max_external, quiet=quiet, facts=facts)
+    # curated 的核价（至多 3×天数 个景点 + 天数−1 家酒店）与餐宿就近补查（每天至多 2 次）
+    # 排在 B2 之后、跟它共用 max_external：先从 B2 的主干路段预算里留出位置。
+    reserve = 6 * max(1, int(needs.get("days") or 1)) - 1 if pipeline == "curated" else 0
+    ext = gather_external(needs, wiki_text, max_external, quiet=quiet, facts=facts, reserve=reserve)
     mark(f"B2 外部取数   {ext['external_count']} 次（并行两波）+ 路段 {len(ext['legs'])} 条")
     context = build_context(needs, wiki_text, ext, facts)
 
