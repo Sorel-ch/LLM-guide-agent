@@ -42,6 +42,17 @@ def test_selection():
     assert repair_opening(groups, POIS)
     assert groups[0]["items"][0]["type"] == "meal"  # 特色街区可以是合理餐点，不能一刀切。
     assert groups[0]["items"][1]["name"] == "午间餐厅"
+    # 草稿里的餐次同样钳制（午餐 11:30 起、晚餐 17:00 起）：不钳的话晚餐排在午休段，
+    # "午休到 17:00"的正餐店会被判营业冲突，被换成全城唯一全天营业又没用过的一家。
+    from planning.experts import deterministic_day_items
+    table = {**POIS, "正餐馆": poi("餐饮服务", 121.012, 31.012, 80, "11:00-14:00,16:30-20:30")}
+    draft = deterministic_day_items({"day": 1}, ["动漫馆", "老街"], table,
+                                    {"lunch": "午间餐厅", "dinner": "正餐馆", "hotel": None},
+                                    False, True, True, arrival={"start": 9 * 60 + 56, "lunch_first": False})
+    assert [(i["name"], i["start_time"], i["end_time"]) for i in draft] == [
+        ("动漫馆", "09:56", "11:26"), ("午间餐厅", "11:30", "12:30"), ("老街", "12:30", "14:00"),
+        ("正餐馆", "17:00", "18:00")]
+    assert repair_opening([{"day": 1, "items": draft}], table) == []
 
 
 def test_orchestrator_with_introductions():

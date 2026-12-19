@@ -6,6 +6,7 @@ import re
 from typing import Any, Callable
 
 from .requirements import food_preference_match
+from .schedule import DINNER_OPEN_MIN, LUNCH_OPEN_MIN
 
 
 CURATOR_PROMPT = """你是景点策展专家，不是行程写手。只从给出的候选 ID 中选择地点。
@@ -171,6 +172,11 @@ def deterministic_day_items(day: dict[str, Any], names: list[str], pois: dict[st
             return
         poi = pois[name]
         start = clock
+        if kind == "meal":
+            # 餐次钳制与 schedule_day 同一套规则。草稿时间只用来判营业冲突，不钳的话晚餐落在
+            # 午休段（15:30–16:30），附近"午休到 17:00"的正餐店全被判冲突，最后换成全城
+            # 唯一全天营业又没用过的一家（2026-12-19 苏州实测：晚餐被换到 44 公里外的农家乐）。
+            start = max(start, DINNER_OPEN_MIN if slot == "dinner" else LUNCH_OPEN_MIN)
         end = start + duration
         items.append({"name": name, "type": kind, "start_time": f"{start // 60:02d}:{start % 60:02d}",
                       "end_time": f"{end // 60:02d}:{end % 60:02d}", "transport": "",
