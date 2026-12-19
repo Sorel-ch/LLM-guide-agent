@@ -321,17 +321,30 @@ def weather_rows(ext: dict, start: str | None = None, end: str | None = None) ->
 
 
 def planning_budget_limits(needs: dict[str, Any], pois: dict[str, dict],
-                           selected: list[str], days: int) -> dict[str, Any]:
-    """只按已知费用预留；0 表示预算未知，不把未知住宿/返程当零元。"""
+                           selected: list[str], days: int,
+                           tickets: float | None = None,
+                           outbound_fare: float | None = None) -> dict[str, Any]:
+    """只按已知费用预留；0 表示预算未知，不把未知住宿/返程当零元。
+
+    门票小计与去程车票是**核价之后的真实金额**（tickets 由调用方按已选景点的实测票价汇总，
+    无证据的景点不算 0 元，记进 ticket_unknown；去程票价来自 12306 的定价查询）。
+    此前这里读台账的 ticket_price——那个键全仓库没有任何地方写入，小计恒为 0，
+    限额形同虚设（2026-12-13 杭州实测人均上限 166.67，349 元的馆子照样被选）。"""
     budget = int(needs.get("budget_yuan") or 0)
     party = int(needs.get("party_size") or 1)
-    tickets = sum((_num(pois[n].get("ticket_price")) or 0) * party for n in selected)
+    ticket_unknown = [n for n in selected if n not in pois] if tickets is None else []
+    tickets = 0.0 if tickets is None else float(tickets)
+    fare = float(outbound_fare or 0)
+    known = round(tickets * party + fare * party, 2)
     nights = max(0, days - 1)
     meals = max(0, days * 2)
-    remainder = max(0, budget - tickets) if budget else 0
+    remainder = max(0, budget - known) if budget else 0
     meal_limit = remainder / max(1, meals * party) if budget else None
     hotel_limit = remainder / max(1, nights) * 0.65 if budget and nights else None
-    return {"known_ticket_subtotal": tickets, "party_size": party,
+    return {"known_ticket_subtotal": round(tickets * party, 2),
+            "known_outbound_fare": round(fare * party, 2),
+            "party_size": party,
+            "ticket_unknown": ticket_unknown,
             "meal_per_person_limit": round(meal_limit, 2) if meal_limit is not None else None,
             "hotel_per_night_limit": round(hotel_limit, 2) if hotel_limit is not None else None,
             "unknown_reservations_required": nights > 0 or bool(needs.get("intercity"))}

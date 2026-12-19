@@ -116,6 +116,11 @@ def audit_plan(raw: dict[str, Any]) -> dict[str, Any]:
                                     day=day.day, item_id=item_id))
             start, end = minutes(item.start_time), minutes(item.end_time)
             if item.type == "transit" and item.path_status == "cross_city":
+                if start is not None and end is not None and end <= start:
+                    # 夜行车次跨午夜到达：提醒"次日到达"，别让读者以为当天晚上就到了。
+                    issues.append(issue("overnight_arrival",
+                                        f"{item.name} 是夜行车次，{item.end_time} 为次日到达时刻",
+                                        day=day.day, item_id=item_id))
                 if start is None and rail_scheduled:
                     issues.append(issue("intercity_schedule_unverified",
                                         f"城际段 {item.name} 未取得 12306 实测班次，时刻待核实",

@@ -83,16 +83,27 @@ def _aliases(name: str, city: str = "") -> list[str]:
     candidates += [re.sub(r"(?:步行街|中心)$", "", stem)]
     candidates = [c for c in candidates if c and "城墙" not in c]
     if city:
-        candidates = [re.sub(rf"^{re.escape(city)}", "", c).strip() for c in candidates]
+        # 剥城市前缀只在"剥完还剩专名"时才做：宁波博物院剥成"博物院"是纯类别词，
+        # 真正能对上"宁波博物馆"的是**保留城市前缀的**机构异名（博物院↔博物馆）。
+        stripped = [re.sub(rf"^{re.escape(city)}", "", c).strip() for c in candidates]
+        candidates += [s for s, c in zip(stripped, candidates) if s and s != c and s not in (
+            "博物馆", "博物院", "景区", "风景区", "公园", "遗址", "步行街", "中心")]
     candidates = [re.sub(r"^(?:老门东|夫子庙)", "", c).strip() for c in candidates]
     # 类别前缀 + 专名 + 类别后缀，如南京城墙台城景区 → 台城。
     prefixed = re.sub(r"^.+?(?:城墙|古城|古街|老街|寺庙|博物院|博物馆)", "", stem)
     candidates.append(re.sub(r"(?:遗址|景区|风景区)$", "", prefixed))
-    # 切词后的残名不能只是城市名，否则“宁波博物院→宁波”会误中全城条目。
+    # 切词后的残名不能只是城市名，否则“宁波博物院→宁波”会误中全城条目；
+    # 也不能只剩类别词：“苏州博物馆(本馆)”剥完括号、去掉城市前缀就剩“博物馆”，
+    # 拿它去配会同时命中“苏州博物馆”与“苏州博物馆西馆”被判歧义，对不上已有的本馆条目。
+    generic = {"博物馆", "博物院", "景区", "风景区", "遗址", "步行街", "中心", "公园"}
     valid = []
     for candidate in candidates:
         candidate = candidate.strip()
-        if len(candidate) < 2 or (city and candidate == city):
+        if len(candidate) < 2 or (city and candidate == city) or candidate in generic:
+            continue
+        # 剥完城市前缀只剩"单字 + 类别词"的（宁波博物院→波博物馆）是切错了一个字，
+        # 那个单字是专名的尾巴，不是专名——这种残名不能拿去配。
+        if city and re.match(r"^.(?:博物馆|博物院|景区|风景区|公园)$", candidate):
             continue
         valid.append(candidate)
     return sorted(set(valid), key=len, reverse=True)
@@ -107,6 +118,13 @@ def match_entry(name: str, entries: dict[str, str], city: str = "") -> tuple[str
     # 主景点允许带子景点说明（秋瑾故居，含秋瑾烈士纪念碑），但多个候选仍须拒绝。
     if len(hits) == 1:
         return hits[0], entries[hits[0]]
+    if len(hits) > 1 and name not in entries:
+        # 去括号后的精确名优先：高德叫"苏州博物馆(本馆)"，wiki 里有"苏州博物馆"和
+        # "苏州博物馆西馆"两条——按别名配两条都中，被判歧义，本馆条目一直对不上。
+        # 这里只认"剥掉括号之后恰好同名"的那一条，不按包含关系挑最短的。
+        stem = re.sub(r"[（(].*?[)）]", "", name).strip()
+        if stem != name and stem in hits:
+            return stem, entries[stem]
     return None
 
 

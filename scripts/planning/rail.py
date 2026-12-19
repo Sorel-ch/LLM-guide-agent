@@ -354,6 +354,11 @@ def apply_rail(item: dict[str, Any], info: dict[str, Any], data: dict[str, Any] 
         return      # 没选上班次（12306 不可用）：保持"班次、时刻与票价待核实"的占位行
     train = _train(priced or info)
     item.update(start_time=train["depart"], end_time=train["arrive"], source="rail_12306")
+    depart_min, arrive_min = minutes(train["depart"]), minutes(train["arrive"])
+    if depart_min is not None and arrive_min is not None and arrive_min <= depart_min:
+        # 夜行车次跨午夜到达（2026-12-19 武汉实测 D7 汉口 22:00 → 成都东 07:54，等于多出一晚）。
+        # 时刻本身是对的，但方案里不说清楚就会被当成"当天晚上就到了"。
+        item["tip"] = ((item.get("tip") or "") + "；夜行车次，次日到达，到达后需自行安排当晚休息").lstrip("；")
     item["transport"] = (f"{train['train']} {train['board_station']}→{train['alight_station']} "
                          f"{train['depart']}–{train['arrive']}（{train['duration']}）"
                          + (f" {priced.get('seat_label')}" if priced else ""))

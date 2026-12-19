@@ -34,7 +34,7 @@ def test_selection():
     selected, warnings = parse_curation({"selected": [{"candidate_id": "动漫馆"},
         {"candidate_id": "虚构点"}, {"candidate_id": "午间餐厅"}]}, POIS, {"must_visit": ["老街"]}, 4)
     assert selected == ["老街", "动漫馆"] and len(warnings) == 2
-    selected = hospitality_for_day(["动漫馆", "老街"], POIS, km_between)
+    selected, _notes = hospitality_for_day(["动漫馆", "老街"], POIS, km_between)
     assert selected["hotel"] == "酒店" and selected["lunch"] != selected["dinner"]
     groups = [{"day": 1, "items": [{"name": "老街", "type": "meal", "start_time": "10:00", "end_time": "11:00"},
         {"name": "晚间餐厅", "type": "attraction", "start_time": "11:40", "end_time": "12:30"}]}]
@@ -291,7 +291,14 @@ def test_rail_intercity_pricing():
     assert names[:4] == ["杭州→上海", "上海站→晚间餐厅", "晚间餐厅", "晚间餐厅→动漫馆"], names
     assert (rows[1]["start_time"], rows[1]["end_time"]) == ("13:30", "13:42")
     assert (rows[2]["start_time"], rows[2]["end_time"]) == ("13:42", "14:42")
-    assert (rows[4]["name"], rows[4]["start_time"], rows[4]["end_time"]) == ("动漫馆", "14:54", "16:24")
+    assert (rows[4]["name"], rows[4]["start_time"], rows[4]["end_time"]) == ("动漫馆", "14:54", "16:48")
+    # 晚餐 17:00 才开饭：等餐的空档先补给前一个景点（至多 60 分钟），这里动漫馆多游 24 分钟，
+    # 它后面的交通段起点跟着后移，不留"腿比景点先出发"的倒挂。
+    dinner = next(r for r in rows if r["type"] == "meal" and r["start_time"] == "17:00")
+    assert "前一站延长游览 24 分钟" in dinner["tip"]
+    leg_after = rows[rows.index(rows[4]) + 1]
+    assert leg_after["start_time"] == rows[4]["end_time"]
+    assert not any(i["code"] == "time_overlap" for i in plan["quality"]["issues"])
     assert any("13:54 才能开始游览：首日只排得下 1 个景点" in w for w in plan["sources"]["curation_warnings"])
     assert any("首日到达较晚" in w for w in plan["sources"]["curation_warnings"])
     # 一班都赶不上：赴站 15 分钟 18:15 到，18:20 发车只剩 5 分钟进站，记 warning 并如实选它；
@@ -563,9 +570,11 @@ def test_requirement_structure_and_preferences():
         "近火锅": poi("餐饮服务", 120.15, 30.25, 60),
         "远火锅": poi("餐饮服务", 121.0, 31.0, 60),
     }
-    chosen = hospitality_for_day(["西湖", "雷峰塔"], restaurants, km_between,
-                                 core_food_preferences=["火锅"])
-    assert "火锅" in chosen["lunch"] and "火锅" in chosen["dinner"]
+    chosen, _ = hospitality_for_day(["西湖", "雷峰塔"], restaurants, km_between,
+                                    core_food_preferences=["火锅"])
+    # 同一个核心词每天最多优先一顿（成都实测六顿全是火锅）：午餐优先了火锅，
+    # 晚餐不再拿它当排序依据，选离动线近的普通餐厅。
+    assert "火锅" in chosen["lunch"] and chosen["dinner"] == "普通餐厅"
     groups = [{"day": 1, "items": [
         {"name": "西湖", "type": "attraction", "start_time": "09:00", "end_time": "10:30"},
         {"name": "晚间餐厅", "type": "meal", "start_time": "11:40", "end_time": "12:30"},
@@ -700,21 +709,21 @@ def test_hospitality_slot_and_repair_cap():
         "只做午饭": poi("餐饮服务", 121.002, 31.0, 40, "11:00-14:00"),
         "全天营业": poi("餐饮服务", 121.01, 31.0, 60),
     }
-    chosen = hospitality_for_day(["景点"], table, km_between)
+    chosen, _ = hospitality_for_day(["景点"], table, km_between)
     assert chosen["lunch"] == "只做午饭" and chosen["dinner"] == "只做晚饭"
     # 没有营业信息的照旧可选；这个时段营业的一家都没有时才放开营业时间。
     only = {k: v for k, v in table.items() if k in ("景点", "只做晚饭", "全天营业")}
-    assert hospitality_for_day(["景点"], only, km_between)["lunch"] == "全天营业"
-    assert hospitality_for_day(["景点"], {k: table[k] for k in ("景点", "只做晚饭")}, km_between)["lunch"] == "只做晚饭"
+    assert hospitality_for_day(["景点"], only, km_between)[0]["lunch"] == "全天营业"
+    assert hospitality_for_day(["景点"], {k: table[k] for k in ("景点", "只做晚饭")}, km_between)[0]["lunch"] == "只做晚饭"
     # 冷饮店、咖啡厅不当正餐（2026-12-19 武汉实测：蜜雪冰城成了午餐、咖啡厅成了晚餐）：
     # 离景点再近、人均再低也不选，正餐馆远一点也选它；正餐类一家不剩时这一餐宁可直接空着。
     drinks = {**{k: table[k] for k in ("景点",)},
               "奶茶店": poi("餐饮服务;冷饮店;冷饮店", 121.0001, 31.0, 8, "09:00-24:00"),
               "咖啡厅": poi("餐饮服务;咖啡厅;咖啡厅", 121.0002, 31.0, 42, "10:00-18:00"),
               "热干面店": poi("餐饮服务;小吃快餐店;小吃快餐店", 121.02, 31.0, 12, None)}
-    picked = hospitality_for_day(["景点"], drinks, km_between)
+    picked, _ = hospitality_for_day(["景点"], drinks, km_between)
     assert picked["lunch"] == "热干面店" and picked["dinner"] is None      # 只有一家正餐：晚餐不重复排同一家，也不拿饮品店凑
-    none = hospitality_for_day(["景点"], {k: drinks[k] for k in ("景点", "奶茶店", "咖啡厅")}, km_between)
+    none, _ = hospitality_for_day(["景点"], {k: drinks[k] for k in ("景点", "奶茶店", "咖啡厅")}, km_between)
     assert none == {"lunch": None, "dinner": None, "hotel": None}
     # 先分远近、再比有没有价：旁边的馆子还没核到人均，也该排在 5.7 公里外一家人均 8 元的店前面
     # （12-19 武汉实测：凌波门旁搜到了馆子，晚餐却排到江对岸）。
@@ -722,10 +731,10 @@ def test_hospitality_slot_and_repair_cap():
              "远处有价": poi("餐饮服务;中餐厅;综合酒楼", 121.06, 31.0, 8, "09:00-21:00"),
              "近处无价甲": poi("餐饮服务;中餐厅;综合酒楼", 121.004, 31.0, None, "10:00-22:00"),
              "近处无价乙": poi("餐饮服务;中餐厅;综合酒楼", 121.0045, 31.0, None, "10:00-22:00")}
-    ranked = hospitality_for_day(["景点"], mixed, km_between)
+    ranked, _ = hospitality_for_day(["景点"], mixed, km_between)
     assert ranked["lunch"] == "近处无价甲" and ranked["dinner"] == "近处无价乙"
     same_side = {**mixed, "近处有价": poi("餐饮服务;中餐厅;综合酒楼", 121.006, 31.0, 30, "10:00-22:00")}
-    assert hospitality_for_day(["景点"], same_side, km_between)["lunch"] == "近处有价"      # 同一档里有价的在前
+    assert hospitality_for_day(["景点"], same_side, km_between)[0]["lunch"] == "近处有价"      # 同一档里有价的在前
     # 营业替换同样不换成饮品店。
     late = [{"day": 1, "items": [
         {"name": "景点", "type": "attraction", "start_time": "09:00", "end_time": "10:30"},
@@ -783,6 +792,191 @@ def test_orchestrator_nearby_search():
         orch.llm, orch.run_calls, orch.collect_wiki_sources = saved
 
 
+def test_batch2_budget_limits():
+    """预算限额用真实门票小计与去程车票：ticket_price 全仓库没人写入，删掉它之后限额才生效。"""
+    from planning.assemble import planning_budget_limits
+    needs = {"days": 2, "party_size": 2, "budget_yuan": 1000, "intercity": True}
+    limits = planning_budget_limits(needs, {}, ["A", "B"], 2, tickets=120, outbound_fare=150)
+    # 已知费用 = 门票 120*2 + 去程 150*2 = 540；剩 460 → 4 餐 2 人 → 人均 57.5；住宿 1 晚 65% → 299
+    assert limits["known_ticket_subtotal"] == 240 and limits["known_outbound_fare"] == 300
+    assert limits["meal_per_person_limit"] == 57.5 and limits["hotel_per_night_limit"] == 299.0
+    assert limits["ticket_unknown"] == []
+    zero = planning_budget_limits(needs, {}, [], 2)
+    assert zero["known_ticket_subtotal"] == 0 and zero["meal_per_person_limit"] == 125.0
+    # 超限候选按价格从低到高选最便宜的，并写进提示（以前是"落在最后按距离"，等于随机挑一家贵的）。
+    table = {
+        "景点A": poi("风景名胜", 121.0, 31.0), "景点B": poi("风景名胜", 121.01, 31.0),
+        "贵餐厅": poi("餐饮服务", 121.001, 31.0, 300, "09:00-21:00"),
+        "便宜餐厅": poi("餐饮服务", 121.002, 31.0, 80, "09:00-21:00"),
+        "中档餐厅": poi("餐饮服务", 121.003, 31.0, 120, "09:00-21:00"),
+    }
+    chosen, notes = hospitality_for_day(["景点A", "景点B"], table, km_between,
+                                        price_limits={"lunch": 50, "dinner": 50})
+    assert chosen["lunch"] == "便宜餐厅" and chosen["dinner"] == "中档餐厅"
+    assert any("超" in n and "最便宜" in n for n in notes)
+
+
+def test_batch2_local_cuisine():
+    """"当地美食"记标记；外国餐厅/酒吧排在本地菜后面；同一个核心词每天最多优先一顿。"""
+    from planning.requirements import preserve_core_preferences, has_local_cuisine
+    assert has_local_cuisine("成都三日游，想吃当地美食")
+    assert has_local_cuisine("", ["特色小吃"])
+    assert not has_local_cuisine("成都三日游，想吃火锅")
+    needs = preserve_core_preferences({"themes": ["美食"]}, "成都三日游，想吃当地美食")
+    assert needs["prefer_local_cuisine"] is True
+    assert not preserve_core_preferences({"themes": ["美食"]}, "成都三日游，想吃火锅").get("prefer_local_cuisine")
+    table = {
+        "景点": poi("风景名胜", 121.0, 31.0),
+        "本地川菜": poi("餐饮服务;中餐厅;川菜", 121.004, 31.0, 70, "09:00-21:00"),
+        "咖喱之家": poi("餐饮服务;外国餐厅;东南亚菜", 121.001, 31.0, 45, "09:00-21:00"),
+        "日咖夜酒": poi("餐饮服务;酒吧;酒吧", 121.002, 31.0, 60, "09:00-24:00"),
+        "本地小馆": poi("餐饮服务;中餐厅;川菜", 121.005, 31.0, 50, "09:00-21:00"),
+    }
+    chosen, _ = hospitality_for_day(["景点"], table, km_between, prefer_local_cuisine=True)
+    assert chosen["lunch"] == "本地川菜" and chosen["dinner"] == "本地小馆"
+    # 不点本地菜时仍按原来的动线选：外国餐厅近就选它。
+    plain, _ = hospitality_for_day(["景点"], table, km_between)
+    assert plain["lunch"] == "咖喱之家"
+    # 低分馆子降权（不剔除）："夜上黄鹤楼"被标成中餐厅、评分 3.9，排在有分的候选后面。
+    low = {**table, "夜上黄鹤楼": {**poi("餐饮服务;中餐厅", 121.0005, 31.0, 30, "09:00-21:00"), "rating": "3.9"}}
+    picked, _ = hospitality_for_day(["景点"], low, km_between)
+    assert picked["lunch"] != "夜上黄鹤楼"
+    # 核心词降频：午餐优先过"火锅"之后，晚餐不再拿它当依据。
+    hot = {"景点": table["景点"],
+           "近火锅": poi("餐饮服务", 121.001, 31.0, 60, "09:00-21:00"),
+           "远火锅": poi("餐饮服务", 121.09, 31.0, 60, "09:00-21:00"),
+           "普通餐厅": poi("餐饮服务", 121.002, 31.0, 40, "09:00-21:00")}
+    first, _ = hospitality_for_day(["景点"], hot, km_between, core_food_preferences=["火锅"])
+    assert first["lunch"] == "近火锅" and first["dinner"] == "普通餐厅"
+
+
+def test_batch2_hotel_continuity():
+    """酒店连续性：沿用前一晚那家，除非它离次日首站比最佳新候选远 2 km 以上；选址先看次日首站。"""
+    table = {
+        "景点A": poi("风景名胜", 121.0, 31.0), "景点B": poi("风景名胜", 121.01, 31.0),
+        "次日首站": poi("风景名胜", 121.02, 31.0),
+        "前一晚酒店": poi("住宿服务", 121.021, 31.0, 200),
+        "新酒店": poi("住宿服务", 121.02, 31.001, 220),
+        "远处酒店": poi("住宿服务", 121.09, 31.0, 180),
+    }
+    chosen, notes = hospitality_for_day(["景点A", "景点B"], table, km_between,
+                                        next_day=["次日首站"], previous_hotel="前一晚酒店")
+    assert chosen["hotel"] == "前一晚酒店" and any("沿用" in n for n in notes)
+    # 前一晚的离次日首站远 2 km 以上才换。
+    far = {**table, "前一晚酒店": poi("住宿服务", 121.06, 31.0, 200)}
+    chosen, _ = hospitality_for_day(["景点A", "景点B"], far, km_between,
+                                    next_day=["次日首站"], previous_hotel="前一晚酒店")
+    assert chosen["hotel"] == "新酒店"
+    # 没有前一晚记录时照旧选；候选为空时沿用前一晚那家。
+    empty = {k: v for k, v in table.items() if k != "新酒店"}
+    chosen, _ = hospitality_for_day(["景点A", "景点B"], empty, km_between,
+                                    next_day=["次日首站"], previous_hotel="前一晚酒店")
+    assert chosen["hotel"] == "前一晚酒店"
+
+
+def test_batch2_walking_fee_and_aliases():
+    """步行腿记 0 元（不是未知）；介绍别名认去括号后的精确名，不只剩类别词。"""
+    from planning.legs import leg_index
+    ext = {"pois": {"甲": {"coord": "1,1"}, "乙": {"coord": "2,2"}},
+           "results": [("get_amap_direction", {"origin": "1,1", "destination": "2,2", "mode": "walking"},
+                        {"ok": True, "data": {"route": {"paths": [{"cost": {"duration": 600}}]}}})]}
+    legs = leg_index(ext)
+    assert legs[0]["fee"] == 0
+    # 没测到时长的步行腿不补 0：那是缺数据，不是免费。
+    ext2 = {"pois": {"甲": {"coord": "1,1"}, "乙": {"coord": "2,2"}},
+            "results": [("get_amap_direction", {"origin": "1,1", "destination": "2,2", "mode": "walking"},
+                         {"ok": True, "data": {"route": {"paths": [{}]}}})]}
+    assert leg_index(ext2)[0]["fee"] is None
+    from planning.introductions import match_entry, _aliases
+    assert match_entry("苏州博物馆(本馆)", {"苏州博物馆": "本馆", "苏州博物馆西馆": "西馆"}, "苏州")[0] == "苏州博物馆"
+    assert "博物馆" not in _aliases("苏州博物馆(本馆)", "苏州")
+    # 防错配那组不受影响。
+    assert match_entry("宁波博物院", {"宁波": "宁波城市介绍"}, "宁波") is None
+    assert match_entry("汉庭酒店(北京站店)", {"汉庭酒店(上海站店)": "别家分店"}, "北京") is None
+    assert match_entry("天一阁·月湖", {"天一阁": "藏书楼", "月湖": "公园"}, "宁波") is None
+
+
+def test_batch2_pre_meal_gap():
+    """餐前空档：补给紧邻的前一个景点（至多 60 分钟），剩下的写进 tip；没测过的腿不补时间。"""
+    legs = [{"a": "景点", "b": "餐厅", "a_coord": "1", "b_coord": "2", "minutes": 12, "mode": "transit", "fee": 2}]
+    day = {"day": 1, "items": [
+        {"name": "景点", "type": "attraction"},
+        {"name": "景点→餐厅", "type": "transit"},
+        {"name": "餐厅", "type": "meal", "slot": "dinner"}]}
+    schedule_day(day, legs, start=14 * 60)
+    # 14:00 游 90 分钟到 15:30，腿 12 分钟到 15:42，晚餐 17:00：等 78 分钟，补 60 给景点，剩 18 自由活动。
+    assert day["items"][0]["end_time"] == "16:30"
+    assert day["items"][1]["start_time"] == "16:30" and day["items"][1]["end_time"] == "16:42"
+    assert day["items"][2]["start_time"] == "17:00"
+    assert "前一站延长游览 60 分钟" in day["items"][2]["tip"] and "18 分钟" in day["items"][2]["tip"]
+    from planning.audit import audit_plan
+    raw = {"plan_id": "gap", "days_count": 1, "days": [{"day": 1, "sights": 1, "timeline": [
+        {**i, "name": i["name"]} for i in day["items"]]}]}
+    assert "time_overlap" not in audit_plan(raw)["issue_counts"]
+    # 没测过的腿不延长前一站，等待全写进 tip。
+    missing = {"day": 1, "items": [
+        {"name": "景点", "type": "attraction"},
+        {"name": "景点→餐厅", "type": "transit", "path_status": "missing"},
+        {"name": "餐厅", "type": "meal", "slot": "dinner"}]}
+    schedule_day(missing, [], start=14 * 60)
+    assert missing["items"][0]["end_time"] == "15:30"
+    assert "距开饭还有" in missing["items"][2]["tip"]
+
+
+def test_batch2_qianfan_retry_and_overnight():
+    """千帆 RATE_LIMIT_SEARCH_QPS 按高德 CUQPS 同样退避重发；夜行车次给次日到达提示。"""
+    import planning.tools as tools
+    attempts = []
+
+    def flaky(tool, args):
+        attempts.append(tool)
+        if len(attempts) < 3:
+            return {"ok": False, "error_code": "UPSTREAM_HTTP_ERROR",
+                    "error_msg": "HTTP 429 RATE_LIMIT_SEARCH_QPS", "data": {}}
+        return {"ok": True, "data": {"webpages": []}}
+
+    saved = tools._run_once
+    tools._run_once = flaky
+    try:
+        import time as _time
+        sleeps = []
+        orig_sleep = _time.sleep
+        _time.sleep = sleeps.append
+        tool, args, payload = tools.run_one("qianfan_web_search", {"q": "x"}, True)
+        _time.sleep = orig_sleep
+    finally:
+        tools._run_once = saved
+    assert payload["ok"] and len(attempts) == 3 and sleeps == [0.6, 1.2]
+    from planning import rail
+    item = {"name": "武汉→成都", "type": "transit", "path_status": "cross_city"}
+    rail.apply_rail(item, {"train": "D7", "depart": "22:00", "arrive": "07:54",
+                           "board_station": "汉口", "alight_station": "成都东", "duration": "09:54"},
+                    {"train": "D7", "depart": "22:00", "arrive": "07:54", "value": 226,
+                     "board_station": "汉口", "alight_station": "成都东", "seat_label": "二等座",
+                     "from": "汉口", "to": "成都东", "date": "2026-12-26", "prices": {"二等座": 226}})
+    assert "次日到达" in item["tip"] and item["cost"] == 226
+    from planning.audit import audit_plan
+    raw = {"plan_id": "night", "days_count": 1, "days": [{"day": 1, "sights": 0, "timeline": [
+        {"type": "transit", "name": "武汉→成都", "path_status": "cross_city",
+         "start_time": "22:00", "end_time": "07:54"}]}]}
+    assert audit_plan(raw)["issue_counts"].get("overnight_arrival") == 1
+
+
+def test_batch2_thin_day_backfill():
+    """薄日补位（安全网）：分天后不足 2 个景点的那天，从未选的本市候选里取最近的补上并标注。"""
+    table = {"景A": poi("风景名胜", 121.0, 31.0), "景B": poi("风景名胜", 121.001, 31.0),
+             "景C": poi("风景名胜", 121.09, 31.0),
+             "未选近": poi("风景名胜", 121.002, 31.0), "未选远": poi("风景名胜", 121.5, 31.5),
+             "餐厅": poi("餐饮服务", 121.001, 31.0)}
+    out = order_selected(["景A", "景B", "景C"], table, 2, None)
+    assert out["backfilled"], "分天后有薄日就该补位"
+    assert all(x["source"] in ("spare", "ledger") for x in out["backfilled"])
+    # 补进来的点离那天不超过 BALANCE_MAX_KM，且不是餐饮。
+    for x in out["backfilled"]:
+        assert x["name"] in table and x["km"] <= 10.0
+    assert not any("餐厅" in d["names"] for d in out["days"])
+
+
 if __name__ == "__main__":
     test_selection()
     test_orchestrator()
@@ -796,4 +990,11 @@ if __name__ == "__main__":
     test_rail_intercity_pricing()
     test_rail_selection_rules()
     test_rail_day_shaping()
-    print("12 组策展、城际排程与景点介绍测试通过")
+    test_batch2_budget_limits()
+    test_batch2_local_cuisine()
+    test_batch2_hotel_continuity()
+    test_batch2_walking_fee_and_aliases()
+    test_batch2_pre_meal_gap()
+    test_batch2_qianfan_retry_and_overnight()
+    test_batch2_thin_day_backfill()
+    print("19 组策展、城际排程与景点介绍测试通过")

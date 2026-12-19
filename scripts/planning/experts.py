@@ -6,7 +6,8 @@ import re
 from typing import Any, Callable
 
 from .audit import visit_fits_open
-from .requirements import food_preference_match
+from .geo import _num
+from .requirements import FOREIGN_CUISINE_RE, food_preference_match
 from .schedule import (DINNER_LAST_MIN, DINNER_OPEN_MIN, LUNCH_LAST_MIN, LUNCH_OPEN_MIN, hhmm)
 
 
@@ -84,6 +85,12 @@ NEARBY_HOTEL_KM = 4.0
 # 午餐晚餐不排它们——就近补查把这一片的店都捞进台账之后，蜜雪冰城（人均 8 元）被排成了午餐、
 # 咖啡厅成了晚餐（2026-12-19 武汉实测）。小吃快餐不在其列：热干面、豆皮这类就是当地的一顿饭。
 NOT_A_MEAL_RE = re.compile(r"冷饮店|咖啡厅|茶艺馆|糕饼店|甜品店")
+# 酒店连续性：前一晚的酒店离次日首站比最佳新候选远出这么多才换（12-08 四城三道多日题两晚换两家，
+# 拖着行李换酒店没有任何收益）。差 2 km 以内就沿用。
+HOTEL_KEEP_SLACK_KM = 2.0
+# 低分馆子降权（不剔除）：高德里"夜上黄鹤楼"被标成"餐饮服务;中餐厅"、评分 3.9，被排成了晚餐
+# （2026-12-19 武汉实测）。4.0 以下排到有分的候选后面，没有别的候选时仍可选。
+LOW_RATING = 4.0
 
 
 def is_meal_venue(poi: dict[str, Any]) -> bool:
@@ -103,25 +110,35 @@ def hospitality_for_day(day_names: list[str], pois: dict[str, dict],
                         used_brands: set[str] | None = None,
                         core_food_preferences: list[str] | None = None,
                         price_limits: dict[str, float] | None = None,
-                        entry: str | None = None) -> dict[str, str | None]:
-    """按增量绕行选择餐宿；明确偏好优先于没有证据的泛餐饮。
+                        entry: str | None = None,
+                        prefer_local_cuisine: bool = False,
+                        preferred_cores: set[str] | None = None,
+                        previous_hotel: str | None = None) -> tuple[dict[str, str | None], list[str]]:
+    """按增量绕行选择餐宿；明确偏好优先于没有证据的泛餐饮。返回 (餐宿选择, 提示)。
 
     高德 POI 人均只能作参考；选择阶段不把未知价当免费。
     entry 是当天的进入点（到达车站）：当天没有景点时它就是挑晚餐与住宿的锚点；
     午餐排在它与首站之间（到站后先吃饭）时，按到站后的动线挑。
     选餐先看这个时段营不营业：12-08 四城实测，选餐不看营业时间，午休到 17:00 的店被排了午餐，
     再靠事后的营业修复换掉，一换就换到别的片区。
+    超人均/每晚限额的候选**按价格从低到高排**（不再是"落在最后按距离"）并写进提示：
+    限额是软约束不是过滤——一家都买不起时也得给出最便宜的那家，而不是随机挑一家贵的。
+    核心词降频：preferred_cores 是当天已经优先过的核心词，同一个词一天最多优先一顿
+    （成都实测六顿全是火锅）。
+    酒店优先沿用前一晚的（previous_hotel），除非它离次日首站比最佳新候选远 2 km 以上。
     """
     entry = entry if entry in pois else None
     if not day_names and not entry:
-        return {"lunch": None, "dinner": None, "hotel": None}
+        return {"lunch": None, "dinner": None, "hotel": None}, []
     preferences = core_food_preferences or []
     limits = price_limits or {}
     used_brands = used_brands if used_brands is not None else set()
+    preferred_cores = preferred_cores if preferred_cores is not None else set()
     end = pois[day_names[-1]] if day_names else pois[entry]
     lunch_before = pois[entry] if entry else pois[day_names[0]]
     lunch_after = (pois[day_names[0]] if entry else
                    pois[day_names[min(1, len(day_names) - 1)]]) if day_names else pois[entry]
+    notes: list[str] = []
 
     def ranked(category: str, slot: str, strict: bool = True) -> list[tuple[tuple, str]]:
         candidates = []
@@ -136,6 +153,7 @@ def hospitality_for_day(day_names: list[str], pois: dict[str, dict],
             if strict and category == "餐饮服务" and serves_slot(poi, slot) is False:
                 continue
             price = poi.get("price") or poi.get("cost")
+            price = _num(price)
             limit = limits.get(slot)
             over_known_limit = (price is not None and limit is not None and float(price) > limit)
             if slot == "lunch":
@@ -146,15 +164,28 @@ def hospitality_for_day(day_names: list[str], pois: dict[str, dict],
                 detour = distance(end, poi)
                 nearest = detour
                 if slot == "hotel" and next_day:
+                    # 选址先看离次日首站近不近：第二天是从酒店出发的。两端隔得远时，
+                    # "末站→酒店→次日首站"的绕行最小会挑到中间的店（12-19 武汉实测：
+                    # 离当天景点 6.4 km、离次日首站 5.1 km），两头都不方便。
                     detour += distance(poi, pois[next_day[0]])
-            preferred = bool(food_preference_match(name, preferences)) if category == "餐饮服务" else False
+            matched = food_preference_match(name, preferences) if category == "餐饮服务" else []
+            # 同一核心词每天最多优先一顿：剩下的那顿不拿它当排序依据，免得六顿全是火锅。
+            preferred = any(p not in preferred_cores for p in matched)
             # 先分远近两档，同一档里有价的在前：有价只说明预算好估，不该压过"就在旁边"。
             # 12-19 武汉实测，凌波门旁边搜到了馆子，晚餐却排到江对岸 5.4 公里外一家人均 8 元的
             # 烧饼铺——已知价的候选一律排在未知价前面，隔多远都照排。住宿那档看的是绕行。
             far = (detour if slot == "hotel" else nearest) > (NEARBY_HOTEL_KM if slot == "hotel" else NEARBY_MEAL_KM)
-            # 无法证明符合明确品类的候选排在可见名称命中的候选后；未知价不作零成本优势。
-            score = (over_known_limit, category == "餐饮服务" and bool(preferences) and not preferred,
-                     far, price is None, round(detour, 6), name)
+            # 用户点了"当地美食"时，外国餐厅、西餐、酒吧排到本地菜后面。
+            foreign = bool(prefer_local_cuisine and category == "餐饮服务"
+                           and FOREIGN_CUISINE_RE.search(str(poi.get("type") or "")))
+            # 评分过低（<4.0）的馆子降权，不剔除：治"夜上黄鹤楼"这类被标成中餐厅的景点名。
+            rating = _num(poi.get("rating"))
+            low_rated = bool(category == "餐饮服务" and rating is not None and rating < LOW_RATING)
+            # 超限候选按价格从低到高排（超限是软约束：总得有人被选，选最便宜的那个）。
+            price_key = price if over_known_limit else 0.0
+            score = (foreign, over_known_limit,
+                     category == "餐饮服务" and bool(preferences) and not preferred,
+                     low_rated, far, price is None, price_key, round(detour, 6), name)
             candidates.append((score, name))
         return sorted(candidates)
 
@@ -162,15 +193,35 @@ def hospitality_for_day(day_names: list[str], pois: dict[str, dict],
         rows = ranked(category, slot)
         if not rows and category == "餐饮服务":
             rows = ranked(category, slot, strict=False)
-        return rows[0][1] if rows else None
+        if not rows:
+            return None
+        name = rows[0][1]
+        price = _num(pois[name].get("price") or pois[name].get("cost"))
+        limit = limits.get(slot)
+        if price is not None and limit is not None and price > limit:
+            notes.append(f"{slot} 候选均超人均/每晚限额 {limit:g} 元，已选最便宜的 {name}（{price:g} 元）")
+        return name
 
     lunch = pick("餐饮服务", "lunch")
     if lunch:
         used_brands.add(brand_of(lunch))
+        preferred_cores.update(food_preference_match(lunch, preferences))
     dinner = pick("餐饮服务", "dinner")
     if dinner:
         used_brands.add(brand_of(dinner))
-    return {"lunch": lunch, "dinner": dinner, "hotel": pick("住宿服务", "hotel")}
+    # 酒店连续性：前一晚那家还在候选里、且离次日首站不比最佳新候选远 2 km 以上，就沿用。
+    hotel = pick("住宿服务", "hotel")
+    if previous_hotel in pois and hotel and hotel != previous_hotel:
+        anchor = pois[next_day[0]] if next_day else end
+        old_gap = distance(pois[previous_hotel], anchor)
+        new_gap = distance(pois[hotel], anchor)
+        if old_gap <= new_gap + HOTEL_KEEP_SLACK_KM:
+            notes.append(f"沿用前一晚的 {previous_hotel}（离次日首站 {old_gap:.1f} km，"
+                         f"最佳新候选 {new_gap:.1f} km）")
+            hotel = previous_hotel
+    elif previous_hotel in pois and hotel is None:
+        hotel = previous_hotel
+    return {"lunch": lunch, "dinner": dinner, "hotel": hotel}, notes
 
 
 def repair_day_hospitality(groups: list[dict[str, Any]], pois: dict[str, dict],

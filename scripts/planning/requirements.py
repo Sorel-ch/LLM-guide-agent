@@ -12,6 +12,18 @@ from typing import Any
 CORE_FOOD_TERMS = ("火锅", "烧烤", "海鲜", "素食", "小吃", "早茶", "面食", "咖啡", "甜品")
 CORE_FOOD_DISHES = ("烤鸭", "生煎", "小笼包", "担担面", "热干面", "东坡肉", "松鼠桂鱼")
 
+# "当地/本地/特色 + 美食/小吃/菜"：用户要的是本地菜，不是随便一家馆子。
+# 确定性记一个标记（不靠模型抽取）：成都实测"当地美食"的题目里排进了咖喱之家与日咖夜酒。
+LOCAL_CUISINE_RE = re.compile(r"(?:当地|本地|特色|地道)(?:的)?(?:美食|小吃|菜|风味|餐厅|餐馆)")
+# 高德餐饮类目里的非本地菜：只用于"用户点了本地菜"时排到后面，平时不影响选择。
+FOREIGN_CUISINE_RE = re.compile(r"外国餐厅|西餐|日本菜|韩国料理|东南亚菜|意大利菜|法国菜|酒吧|咖啡厅|茶艺馆")
+
+
+def has_local_cuisine(question: str, themes: list[str] | None = None) -> bool:
+    """题目或主题里点了"当地美食"就算。不确定时不猜，只认这几个明确措辞。"""
+    text = str(question or "") + " " + " ".join(str(t) for t in (themes or []))
+    return bool(LOCAL_CUISINE_RE.search(text))
+
 
 def preserve_core_preferences(needs: dict[str, Any], question: str = "") -> dict[str, Any]:
     """保留明确品类，不把用户所有菜名都当成全网检索关键词。"""
@@ -20,16 +32,21 @@ def preserve_core_preferences(needs: dict[str, Any], question: str = "") -> dict
     needs["core_food_preferences"] = list(dict.fromkeys(
         [str(x) for x in (needs.get("core_food_preferences") or []) if str(x)] + found))
     themes = [str(x) for x in (needs.get("themes") or []) if str(x)]
+    # 菜系标记在加核心词进 themes 之前判断：它只按用户自己的措辞认，不认代码追加进去的"小吃"。
+    local = has_local_cuisine(question, themes)
     for term in needs["core_food_preferences"]:
         if term not in themes:
             themes.append(term)
     needs["themes"] = themes[:6]
+    if local:
+        needs["prefer_local_cuisine"] = True
     return needs
 
 
 def requirements_snapshot(needs: dict[str, Any]) -> dict[str, Any]:
     keys = ("days", "intercity", "party_size", "budget_yuan", "themes", "must_visit",
-            "origin", "origin_city", "destination_city", "start_date", "core_food_preferences")
+            "origin", "origin_city", "destination_city", "start_date", "core_food_preferences",
+            "prefer_local_cuisine")
     return {key: needs.get(key) for key in keys if needs.get(key) not in (None, "", [])}
 
 

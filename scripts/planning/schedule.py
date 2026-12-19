@@ -17,6 +17,7 @@ LUNCH_LAST_MIN = 14 * 60      # 午餐最晚的开饭时刻，过了它就当错
 DINNER_LAST_MIN = 20 * 60     # 晚餐同理
 SIGHT_MIN = 90
 MEAL_MIN = 60
+PRE_MEAL_EXTEND_MAX = 60   # 餐次被钳到 17:00 之后时，等餐的空档先补给前一个景点，至多这么多分钟
 
 
 def hhmm(value: int) -> str:
@@ -226,7 +227,44 @@ def schedule_day(day: dict[str, Any], legs: list[dict[str, Any]], start: int = D
         if item["type"] == "meal":
             # 餐次由 slot 决定；旧草稿没写 slot 时按先后认（第一顿午餐、第二顿晚餐）
             slot = item.get("slot") or ("dinner" if "lunch" in meals else "lunch")
-            clock = max(clock, DINNER_OPEN_MIN if slot == "dinner" else LUNCH_OPEN_MIN)
+            opening = DINNER_OPEN_MIN if slot == "dinner" else LUNCH_OPEN_MIN
+            if clock < opening:
+                # 餐次被钳到开饭时刻，前面的空档别干等：先补给前一个景点（至多 60 分钟），
+                # 剩下的写进餐次 tip，明说是自由活动时间。12-19 苏州末日在餐厅外空等 108 分钟，
+                # 武汉第一次空 152 分钟——那不是"行程"，是排程把等待藏了起来。
+                wait = opening - clock
+                used = 0
+                # 只补给**紧邻的前一站**，而且那一站与这一餐之间的腿必须是实测过的：
+                # 没测到的腿（path_status=missing）没有自己的时刻，给它补时间就是编。
+                idx = next(i for i, x in enumerate(day["items"]) if x is item)
+                previous = day["items"][idx - 1] if idx else None
+                following = None
+                if previous is not None and previous["type"] == "transit":
+                    following, previous = previous, (day["items"][idx - 2] if idx >= 2 else None)
+                    if following.get("path_status") == "missing":
+                        previous = None
+                if previous is not None and previous["type"] == "attraction":
+                    end = minutes(previous.get("end_time"))
+                    if end is not None:
+                        used = min(PRE_MEAL_EXTEND_MAX, wait)
+                        previous["end_time"] = hhmm(end + used)
+                        clock += used
+                        # 它后面那条腿是"从这一站出发"的：起止都按实测分钟数后移，
+                        # 不留"腿比景点先走"的倒挂，也不留被旧 end_time 拽短的负时长。
+                        if following is not None and following.get("start_time"):
+                            begin_leg = minutes(following["start_time"])
+                            if begin_leg is not None:
+                                following["start_time"] = hhmm(begin_leg + used)
+                                following["end_time"] = hhmm(begin_leg + used + int(
+                                    next((l["minutes"] or 0 for l in legs
+                                          if l["a"] + "→" + l["b"] == following["name"]), 0)))
+                left = opening - clock
+                item["tip"] = ((item.get("tip") or "") + "；"
+                               + (f"前一站延长游览 {used} 分钟；" if used else "")
+                               + (f"距开饭还有 {left} 分钟，可自由活动" if left > 0 else "")).strip("；")
+                clock = max(clock, opening)
+            else:
+                clock = max(clock, opening)
             meals.add(slot)
         item["start_time"] = hhmm(clock)
         clock += duration

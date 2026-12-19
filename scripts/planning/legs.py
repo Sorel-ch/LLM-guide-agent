@@ -37,6 +37,10 @@ def leg_index(ext: dict) -> list[dict]:
         cost = node.get("cost") or {}
         duration = cost.get("duration") or node.get("duration")
         fee = _num(cost.get("transit_fee"))
+        if args.get("mode") == "walking" and duration and fee is None:
+            # 步行实测腿不花钱，记 0 元而不是 None：12-19 苏州 4 条步行腿全进了 unknown_item_ids，
+            # "市内交通 4 个未知项"是假缺口（未知 ≠ 免费，但步行就是 0，有实测时长才算数）。
+            fee = 0
         out.append({
             "a": coord_names.get(args.get("origin"), args.get("origin")),
             "b": coord_names.get(args.get("destination"), args.get("destination")),

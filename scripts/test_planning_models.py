@@ -164,7 +164,7 @@ def test_price_evidence_and_budget_choice():
         "另一平价餐厅": {"type": "餐饮服务", "lon": 120.003, "lat": 30.003, "price": 70},
     }
     limits = {"lunch": 100, "dinner": 100, "hotel": 300}
-    chosen = hospitality_for_day(["景点A", "景点B"], pois, km_between, price_limits=limits)
+    chosen, _ = hospitality_for_day(["景点A", "景点B"], pois, km_between, price_limits=limits)
     assert chosen["lunch"] != "如院餐厅" and chosen["dinner"] != "如院餐厅"
 
 

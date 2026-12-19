@@ -31,23 +31,26 @@ def run_calls(calls: list[tuple[str, dict]], quiet: bool) -> list:
 
 def run_one(tool_name: str, args: dict, quiet: bool):
     # 网页搜索 UPSTREAM_NO_RESULT 不再原参数重发，失败即返回。
-    # 例外是高德的 CUQPS（个人 key 的并发上限）——那不是数据没有，是请求被挤掉了。
-    # 并发压到 2 之后实测仍会撞（2026-10-18 一跑撞两次，都是重发一次仍挂那一档），
-    # 所以退避着重试到第 3 次：0.6s、1.2s。
+    # 例外是限流——那不是数据没有，是请求被挤掉了：
+    # 高德的 CUQPS（个人 key 并发上限）与千帆的 RATE_LIMIT_SEARCH_QPS
+    # （HTTP 429，2026-12-19 武汉真跑在并发 2 下撞上一次，东湖磨山因此丢了票价）。
+    # 并发压到 2 之后实测仍会撞（2026-10-18 一跑撞两次），所以退避着重试到第 3 次：0.6s、1.2s。
     attempts = 0
     t0 = time.perf_counter()
     while True:
         attempts += 1
         payload = _run_once(tool_name, args)
         msg = str(payload.get("error_msg") or "")
-        if attempts < 3 and not payload.get("ok") and "CUQPS" in msg:
+        limited = ("CUQPS" in msg or "RATE_LIMIT_SEARCH_QPS" in msg
+                   or str(payload.get("error_code") or "") == "RATE_LIMIT_SEARCH_QPS")
+        if attempts < 3 and not payload.get("ok") and limited:
             time.sleep(0.6 * attempts)
             continue
         break
     if not quiet:
         err = "" if payload.get("ok") else \
             f" err={payload.get('error_code')}:{msg[:80]}"
-        retry = "" if attempts == 1 else " (CUQPS 重发)"
+        retry = "" if attempts == 1 else " (限流重发)"
         print(f"    · {tool_name} {json.dumps(args, ensure_ascii=False)[:70]} "
               f"ok={payload.get('ok')} {time.perf_counter() - t0:.1f}s{retry}{err}", file=sys.stderr)
     return tool_name, args, payload
