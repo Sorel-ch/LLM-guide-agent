@@ -1,8 +1,9 @@
 """只读 wiki MCP server：把 `wiki/` 的查询能力暴露给兼容 MCP 的客户端。
 
 设计约束（决定了工具为什么这么切）：
-- `wiki/index.md` 有 13 万字符，其中 1739 行是批量种子页。整份返回会瞬间吃满上下文，
-  所以 read_index 默认只给人工维护的导航区，种子页靠 search_pages 按需命中。
+- `wiki/index.md` 有十几万字符，几乎全是批量导入的种子页。整份吐出会瞬间吃满上下文，
+  所以 read_index 只给人工维护的导航区行清单 + 每一节的页数（coverage），种子页靠 search_pages
+  按需命中。它不带参数：原先的 `scope="seeds"/"all"` 已删（2026-12-19），见 read_index 的说明。
 - 一律只读：任何写操作都不在本 server 的能力范围内，路径也被限制在 `wiki/` 内。
 - 页面过了 `valid_until` 或坐标 `unverified` 时，返回值里带 explicitly 的提示，
   让调用方知道接下来该调高德/千帆搜索补数，而不是直接采信。
@@ -138,45 +139,54 @@ def _index_lines() -> list[str]:
 
 
 @wiki_tool
-def read_index(scope: str = "curated") -> dict[str, Any]:
-    """读 wiki 导航索引，规划任务的第一步。
+def read_index() -> dict[str, Any]:
+    """读 wiki 导航索引，规划任务的第一步，不需要任何参数。
 
-    scope:
-      curated — 人工维护的城市/POI/路线清单（默认，很小，优先用这个）
-      seeds   — Wikivoyage 批量导入的 1700+ 种子页清单（很大，慎用）
-      all     — 整个 index.md（约 13 万字符，几乎一定会撑爆上下文）
+    返回人工维护的导航区页面行清单，外加 coverage 给出每一节有多少页——种子页不出现在清单里，
+    但 coverage 会说明它们存在。判断某个城市有没有资料，一律用 search_pages(城市名) 命中，
+    再用 read_page 打开；整份种子清单十几万字符，返回它会吃掉全部上下文预算。
+
+    没有参数是故意的：原先的 `scope="seeds"/"all"` 留着时，文档写了"慎用"，外部 agent
+    照样调了 `read_index("seeds")`，拿回被截断的十几万字符、烧掉一轮零产出。
     """
     lines = _index_lines()
     if not lines:
         return _fail("INDEX_NOT_FOUND", f"未找到 {INDEX}")
 
     picked: list[str] = []
-    bucket: str | None = None
+    coverage: dict[str, int] = {}
+    heading: str | None = None
+    keep = False
     for line in lines:
         if line.startswith("## "):
-            if scope == "curated":
-                bucket = "keep" if line.startswith(CURATED_HEADINGS) else "drop"
-            elif scope == "seeds":
-                bucket = "keep" if line.startswith(SEED_HEADING) else "drop"
-            else:
-                bucket = "keep"
-            if bucket == "keep":
+            heading = line[3:].split("（")[0].split("(")[0].strip()
+            coverage[heading] = 0
+            keep = line.startswith(CURATED_HEADINGS)
+            if keep:
                 picked.append(line)
             continue
-        if bucket == "keep" and line.strip():
+        if line.startswith("- [") and heading is not None:
+            coverage[heading] += 1
+        if keep and line.strip():
             picked.append(line)
 
-    if scope == "all":
-        picked = [ln for ln in lines if ln.strip()]
-
-    curated_total = sum(1 for ln in picked if ln.startswith("- ["))
+    seed_count = coverage.get(SEED_HEADING[3:].strip(), 0)
+    entry_count = sum(1 for ln in picked if ln.startswith("- ["))
+    if not seed_count:
+        hint = "命中具体页面后用 read_page 取正文；找不到就用 search_pages"
+    else:
+        # 导航区为空时（2026-10-26 回退人工页后就是这样）"上面的清单"并不存在，得直说
+        head = (f"清单之外还有 {seed_count} 个批量导入的种子页，它们不出现在上面的清单里。"
+                if entry_count else f"人工导航区目前是空的；库里另有 {seed_count} 个批量导入的种子页。")
+        hint = (head + "判断某个城市有没有资料，一律用 search_pages(城市名) 命中，再用 read_page 打开；"
+                "不要试图索要完整种子清单")
     return _ok(
         {
             "content": "\n".join(picked),
-            "entry_count": curated_total,
-            "hint": "命中具体页面后用 read_page 取正文；找不到就用 search_pages",
+            "entry_count": entry_count,
+            "coverage": coverage,
+            "hint": hint,
         },
-        {"scope": scope},
     )
 
 

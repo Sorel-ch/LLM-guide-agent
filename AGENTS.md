@@ -115,7 +115,7 @@ photo/location/path / 景点=x/x/x / 折返比`。逐条验收口径：
 
 顺序固定为 **先查 wiki → 再用高德/千帆搜索补数 → 最后综合**：
 
-1. 先读导航区（`wiki/index.md` 的"城市/POI/路线"三节，或 `read_index("curated")`）定位相关
+1. 先读导航区（`wiki/index.md` 的"城市/POI/路线"三节，或 `read_index()`）定位相关
    页面，再用 `read_page` / `read_pages` 加载需要的页，不要全库扫读。
 2. 库里没有的、以及 `meta.warnings` 点出的（过 `valid_until`、`coord_status: unverified`），
    现场调用 `get_amap_*` / `qianfan_web_search` 补齐，再据此修正结论。
@@ -145,12 +145,16 @@ Query **没有写库分支**：不建页、不改页、不动 `index.md`/`log.md
 
 | 工具 | 返回量 | 用法 |
 |---|---|---|
-| `read_index("curated")` | 约 900 字符 | 每次规划的第一步 |
+| `read_index()` | 导航区很小（目前为空，约 300 字符） | 每次规划的第一步，无参数 |
 | `search_pages(keyword)` | 15 条内 | 靠索引行定位，别扫全库正文 |
 | `read_page(path)` / `read_pages([...])` | 单页 2–5 KB | 后者的批量读用来省调用次数 |
 
-`read_index("seeds")` 与 `"all"` 返回 **13.4 万字符**（1739 个种子页清单），
-在有限调用预算下不要调用，只有人工巡检全库时才用。
+`read_index()` **没有参数**（2026-12-19 起）：只回人工导航区的页面行，`coverage` 给出每一节的页数。
+原来的 `scope="seeds"` / `"all"` 已删——这两档返回 **16 万字符**（实测 163,340），文档写了"慎用"，
+10 月仍有外部 agent 照样调 `read_index("seeds")`，返回被截断、烧掉一轮零产出；而默认那档在
+2026-10-26 回退人工页后返回空内容（实测 0 条），等于白调。现在导航区为空时 `coverage` 与 `hint`
+会说明库里有多少种子页、该用 `search_pages`（全索引检索）去命中——规划管线 B1 本来也只依赖
+`search_pages` / `read_pages`。回归在 `scripts/test_wiki_mcp.py`（零网络、只读）。
 返回的 `meta.warnings` 会把"已过期""坐标未核验"直接说给调用方，调用方据此决定转调高德/千帆搜索。
 
 ## v2 受控策展（当前默认，2026-11-19；2026-11-23 模块化）

@@ -146,7 +146,8 @@ E:\code\LLM-guide-agent\.venv\Scripts\python.exe scripts/lint_wiki.py
 `wiki`（[mcp/wiki_mcp.py](mcp/wiki_mcp.py)）——**只读**暴露 `wiki/`，没有任何写操作，
 路径锁死在 `wiki/` 内。四个工具：`read_index` / `search_pages` / `read_page` / `read_pages`。
 规划顺序固定为「先 wiki、再高德/千帆搜索补数、最后综合」。
-`read_index("seeds")` / `"all"` 会返回十几万字符的种子清单，只有人工巡检才用。
+`read_index()` 不带参数：只回人工导航区的页面行与每一节的页数（`coverage`）；
+十几万字符的种子清单不提供（`scope="seeds"/"all"` 已删），某个城市有没有资料用 `search_pages` 命中。
 
 两个 server 的工具返回都是单份紧凑 JSON；`travel` 在 15 分钟内复用同参数结果
 （`TRAVEL_DEDUP_TTL=0` 关闭），命中时标 `meta.reused_call`。Key 由服务启动时从仓库根 `.env` 读取，
