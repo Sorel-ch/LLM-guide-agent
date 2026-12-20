@@ -977,6 +977,60 @@ def test_batch2_thin_day_backfill():
     assert not any("餐厅" in d["names"] for d in out["days"])
 
 
+def test_batch2_must_visit_food_and_empty_groups():
+    """必去点混进饮食词不能挤掉景点；分天空了要如实降级，不 IndexError（2026-12-20 成都真跑）。"""
+    from planning.requirements import preserve_core_preferences
+    needs = preserve_core_preferences({"destination_city": "成都", "must_visit": ["火锅"]},
+                                      "想体验当地火锅并游览有代表性的景点")
+    assert needs["must_visit"] == [] and needs["core_food_preferences"] == ["火锅"]
+    # 即使调用方直接给了 must_visit=["火锅"]，策展也不能把火锅店插进景点集合。
+    table = {"火锅店": poi("餐饮服务", 104.0, 30.0), "武侯祠": poi("风景名胜", 104.01, 30.01)}
+    selected, warnings = parse_curation({"selected": [{"candidate_id": "武侯祠"}]}, table,
+                                        {"must_visit": ["火锅"]}, 6)
+    assert selected == ["武侯祠"] and any("非景点" in w for w in warnings)
+    from planning import rail
+    assert rail.rail_items([]) == []
+    # 编排层：策展只返回一个候选、被去程预裁裁光时，整天为空——如实降级，不崩。
+    import planning.orchestrator as orch
+    saved = (orch.llm, orch.run_calls, orch.collect_wiki_sources)
+    try:
+        orch.llm = lambda *a, **k: {"text": json.dumps({"selected": [
+            {"candidate_id": "动漫馆"}]}), "seconds": 0.1}
+        orch.run_calls = lambda *a, **k: []
+        orch.collect_wiki_sources = lambda *a, **k: {}
+        ext = {"pois": {"动漫馆": poi("科教文化", 121.0, 31.0)}, "adcode": "310100",
+               "results": [], "legs": [], "external_count": 0}
+        plan = run_curated_plan(needs={"destination_city": "上海", "days": 3, "themes": ["动漫"],
+                                       "budget_yuan": 500}, question="测试", ext=ext, pages=[],
+                                start_date="2026-11-20", thinking="off", quiet=True,
+                                max_external=32, mark=lambda _: None)
+        assert plan["degraded"] and "days" not in plan
+    finally:
+        orch.llm, orch.run_calls, orch.collect_wiki_sources = saved
+
+
+def test_batch2_truncated_curation_json():
+    """策展输出被 max_tokens 截断时仍能解出 selected（2026-12-20 成都真跑：8 个 selected + 40 条
+    excluded，末尾切在 excluded 中间；旧 extract_json 配出内层单条对象，parse_curation 拿到丢弃）。"""
+    from planning.assemble import extract_json, extract_curation
+    from planning.experts import parse_curation
+    rows = [{"candidate_id": n, "reason": "r", "preferences": ["景点"]}
+            for n in ("熊猫基地", "武侯祠", "杜甫草堂", "宽窄巷子")]
+    excluded = [{"candidate_id": f"排除{i}", "reason": "重复"} for i in range(30)]
+    text = json.dumps({"selected": rows, "excluded": excluded}, ensure_ascii=False)
+    # 完整输出：正常解析。
+    got = extract_curation(text)
+    assert [r["candidate_id"] for r in got["selected"]] == [r["candidate_id"] for r in rows]
+    # 截断：切在 excluded 数组中间，外层对象配对不上；extract_curation 把内层 selected 数组包回 dict。
+    cut = text.index('"excluded"') + 200
+    truncated = text[:cut]
+    got = extract_curation(truncated)
+    assert isinstance(got, dict) and len(got["selected"]) == 4, got
+    pois = {r["candidate_id"]: {"type": "风景名胜"} for r in rows}
+    selected, _ = parse_curation(got, pois, {}, 9)
+    assert selected == [r["candidate_id"] for r in rows]
+
+
 if __name__ == "__main__":
     test_selection()
     test_orchestrator()
@@ -997,4 +1051,6 @@ if __name__ == "__main__":
     test_batch2_pre_meal_gap()
     test_batch2_qianfan_retry_and_overnight()
     test_batch2_thin_day_backfill()
-    print("19 组策展、城际排程与景点介绍测试通过")
+    test_batch2_must_visit_food_and_empty_groups()
+    test_batch2_truncated_curation_json()
+    print("21 组策展、城际排程与景点介绍测试通过")

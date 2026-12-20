@@ -25,8 +25,14 @@ ALL_DAY_RE = re.compile(r"00:00\s*[-–~]\s*24:00")
 
 
 def extract_json(text: str):
-    """模型偶尔包 ```json 或前后带一句话：从第一个 { 或 [ 起做括号配对扫描，
-    取第一个能解析成功的 JSON 值。比正则贪婪匹配可靠（摘要里也出现过嵌套花括号）。"""
+    """模型偶尔包 ```json 或前后带一句话：从第一个 { 或 [ 起做括号配对扫描。
+
+    正常输出（含 clarify 的 needs/filled、策展的 selected/excluded、分天的 days）取
+    **最早起点的那个完整 JSON 值**——与改动前行为一致，不能换成"扫描中第一个配对的"，
+    否则外层被截断时 clarify 会先配出内层 needs 对象、丢掉 filled。
+    输出被 max_tokens 截断时（成都真跑：策展 8 个 selected 加 40 条 excluded，末尾切在
+    excluded 中间），外层对象配对不上：退回内层 selected 数组，或把能各自配对的
+    {"candidate_id":...} 条目拼回 selected——那是模型真实做出的选择，别当解析失败丢掉。"""
     for start, open_ch in [(i, c) for i, c in enumerate(text or "") if c in "[{"]:
         close_ch = "]" if open_ch == "[" else "}"
         depth, in_str, esc = 0, False, False
@@ -50,7 +56,26 @@ def extract_json(text: str):
                         return json.loads(text[start:j + 1])
                     except json.JSONDecodeError:
                         break
+    # 外层一个都配对不上：截断输出的兜底。
+    rows = re.findall(r'\{[^{}]*"candidate_id"\s*:\s*"[^"]+"[^{}]*\}', text or "")
+    parsed = []
+    for row in rows:
+        try:
+            parsed.append(json.loads(row))
+        except json.JSONDecodeError:
+            continue
+    if parsed:
+        return {"selected": parsed}
     return None
+
+
+def extract_curation(text: str):
+    """策展输出 → {"selected":[...]}。正常走 extract_json；被 max_tokens 截断时它可能配出
+    内层的 selected 数组（外层对象配对不上），包回 dict——parse_curation 只认 dict。"""
+    got = extract_json(text)
+    if isinstance(got, list) and any(isinstance(r, dict) and "candidate_id" in r for r in got):
+        return {"selected": [r for r in got if isinstance(r, dict)]}
+    return got
 
 
 def useful_hours(kind: str, value) -> str | None:

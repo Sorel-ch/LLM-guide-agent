@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import time
 from datetime import datetime, timedelta
 from typing import Any
 
-from .assemble import build_plan_json, extract_json, planning_budget_limits
+from .assemble import build_plan_json, extract_curation, extract_json, planning_budget_limits
 from .audit import minutes
 from .evidence import extract_intercity_evidence, extract_price_evidence
 from .experts import (CURATOR_PROMPT, NEARBY_HOTEL_KM, NEARBY_MEAL_KM, curator_view,
@@ -79,7 +80,13 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
     llm_result = llm([{"role": "system", "content": CURATOR_PROMPT},
                       {"role": "user", "content": view}],
                      max_tokens=1000, thinking=thinking)
-    selected, warnings = parse_curation(extract_json(llm_result["text"]), ext["pois"], needs,
+    if os.getenv("TRAVEL_DEBUG_CURATION"):
+        # 排障产物：策展的输入与原始输出落 .cache/，真跑出问题时不用重跑就能看模型答了什么。
+        from pathlib import Path
+        Path(".cache").mkdir(exist_ok=True)
+        Path(".cache/curation_view.json").write_text(view, encoding="utf-8")
+        Path(".cache/curation_raw.txt").write_text(llm_result.get("text") or "", encoding="utf-8")
+    selected, warnings = parse_curation(extract_curation(llm_result["text"]), ext["pois"], needs,
                                         max_count=max(3 * int(needs.get("days") or 1), 1))
     mark(f"C 景点策展    LLM {llm_result['seconds']:.1f}s，有效候选 {len(selected)} 个")
     if not selected:
@@ -233,6 +240,18 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
                                                         "lunch_first": arrival["shape"]["lunch_first"]}
                                                        if (arrival and index == 0) else None)})
     groups = [g for g in groups if g["items"]]
+    if not groups:
+        # 策展只选了一个候选、又被去程预裁裁光时，整天都是空的。不能往下走：
+        # rail_items/fill_transit 都需要至少一天有内容，硬拼会 IndexError。
+        # 如实降级：没有可执行的真实行程，不用餐饮住宿硬凑。
+        return {"plan_id": f"{datetime.now().strftime('%Y-%m-%dT%H-%M-%S')}_{city or 'plan'}",
+                "question": question, "degraded": True,
+                "markdown": "策展与到达日裁剪之后没有任何可排的真实景点，未生成行程。",
+                "reason": "有效候选不足或到达过晚，分天结果为空",
+                "sources": {"wiki_pages": pages, "external_calls": ext["external_count"],
+                            "llm_calls": 1, "seconds": round(time.perf_counter() - started, 1),
+                            "curation_warnings": warnings,
+                            "routing": {k: v for k, v in suggestion.items() if k != "days"}}}
     for day in groups:
         rebuilt = []
         for item in day["items"]:

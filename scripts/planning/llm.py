@@ -158,6 +158,10 @@ def clarify(turns: list[str], date: str | None, thinking: str) -> dict:
         thinking=thinking,
     )
     got = extract_json(res["text"]) or {}
+    if os.getenv("TRAVEL_DEBUG_CLARIFY"):
+        from pathlib import Path
+        Path(".cache").mkdir(exist_ok=True)
+        Path(".cache/clarify_raw.txt").write_text(res.get("text") or "", encoding="utf-8")
     needs = got.get("needs") if isinstance(got.get("needs"), dict) else {}
     filled = got.get("filled") if isinstance(got.get("filled"), dict) else {}
     missing = [s for s in CLARIFY_SLOTS if str(filled.get(s) or "unknown").lower() not in ("stated", "waived")]

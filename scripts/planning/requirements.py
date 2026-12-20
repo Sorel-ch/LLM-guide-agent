@@ -40,6 +40,13 @@ def preserve_core_preferences(needs: dict[str, Any], question: str = "") -> dict
     needs["themes"] = themes[:6]
     if local:
         needs["prefer_local_cuisine"] = True
+    # 必去点里不许混进饮食词：模型澄清偶尔把"想体验当地火锅"写成 must_visit=["火锅"]，
+    # 而 parse_curation 会把每个必去点按名字包含去台账里硬匹配一个候选插到最前——
+    # "火锅"命中一家火锅店，策展真正的景点反而被挤掉（2026-12-20 成都真跑：策展只返回 1 个候选，
+    # 还是那家火锅店）。饮食原词有 core_food_preferences 与检索位，不该占必去点。
+    if needs.get("must_visit"):
+        needs["must_visit"] = [m for m in needs["must_visit"]
+                               if str(m) not in needs["core_food_preferences"]]
     return needs
 
 

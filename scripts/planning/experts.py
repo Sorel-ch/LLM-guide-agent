@@ -43,6 +43,9 @@ def parse_curation(raw: Any, pois: dict[str, dict], needs: dict[str, Any],
     selected: list[str] = []
     warnings: list[str] = []
     rows = raw.get("selected", []) if isinstance(raw, dict) else []
+    if isinstance(raw, list):
+        # 输出被截断时 extract_json 只能配出内层的 selected 数组，那一行行的就是选择。
+        rows = [r for r in raw if isinstance(r, dict)]
     for row in rows:
         name = row.get("candidate_id") if isinstance(row, dict) else None
         if name not in pois:
@@ -56,6 +59,11 @@ def parse_curation(raw: Any, pois: dict[str, dict], needs: dict[str, Any],
             selected.append(name)
     for wanted in needs.get("must_visit") or []:
         match = next((n for n in pois if wanted == n or wanted in n or n in wanted), None)
+        if match and str(pois[match].get("type") or "").startswith(("餐饮服务", "住宿服务", "交通设施服务")):
+            # 必去点硬匹配到了餐饮/住宿/车站：那不是"必去景点"，不往景点集合里插
+            # （真跑见过 must_visit=["火锅"] 命中一家火锅店，把真正的景点挤掉）。
+            warnings.append(f"必去点匹配到非景点条目，未纳入：{wanted} → {match}")
+            continue
         if match and match not in selected:
             selected.insert(0, match)
         elif not match:

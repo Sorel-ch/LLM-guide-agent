@@ -378,7 +378,9 @@ def apply_rail(item: dict[str, Any], info: dict[str, Any], data: dict[str, Any] 
 
 
 def rail_items(groups: list[dict[str, Any]]) -> list[tuple[str, int, dict[str, Any]]]:
-    """时间线首尾的城际行：("outbound"/"return", 天号, 条目)。"""
+    """时间线首尾的城际行：("outbound"/"return", 天号, 条目)。分组为空时返回空，不崩。"""
+    if not groups:
+        return []
     out = []
     first_day, last_day = groups[0], groups[-1]
     if first_day["items"] and is_rail(first_day["items"][0]):
