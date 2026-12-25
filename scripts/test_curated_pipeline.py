@@ -1031,6 +1031,82 @@ def test_batch2_truncated_curation_json():
     assert selected == [r["candidate_id"] for r in rows]
 
 
+def test_orchestrator_hotel_klook_and_llm_fallback():
+    """编排层：每家酒店优先查 Klook；Klook 未命中时 LLM 兜底一次批量提取并计入 llm_calls。"""
+    import planning.orchestrator as orch
+    hotel_name = "湖景酒店(杭州西湖店)"
+    ledger = {**{k: v for k, v in POIS.items() if k in ("动漫馆", "老街")},
+              hotel_name: poi("住宿服务;宾馆酒店", 121.011, 31.011, None)}
+    saved = (orch.llm, orch.run_calls, orch.collect_wiki_sources)
+
+    def run(mode):
+        llm_seen = []
+
+        def fake_llm(messages, **kwargs):
+            sys_prompt = messages[0]["content"]
+            if "酒店房价证据提取员" in sys_prompt:
+                llm_seen.append(messages)
+                payload = json.loads(messages[1]["content"])
+                rows = []
+                for item in payload:
+                    for pg in item["pages"]:
+                        if "428" in pg["snippet"]:
+                            rows.append({"name": item["name"], "value": 428,
+                                         "page_index": pg["page_index"],
+                                         "quote": "每晚¥428", "reference": False})
+                return {"text": json.dumps({"prices": rows}, ensure_ascii=False), "seconds": 0.1}
+            return {"text": json.dumps({"selected": [{"candidate_id": "动漫馆"},
+                                                   {"candidate_id": "老街"}]}), "seconds": 0.1}
+
+        def fake_run(calls, quiet):
+            out = []
+            for tool, args in calls:
+                q = str(args.get("q") or "")
+                pages = []
+                if tool == "qianfan_web_search" and ("klook" in q or "房价" in q):
+                    if mode == "klook" and "klook" in q:
+                        pages = [{"title": hotel_name,
+                                  "snippet": f"{hotel_name} 西湖区北山街10号 ¥ 320 每晚 此为近30天内最便宜的价格",
+                                  "url": "https://www.klook.cn/zh-CN/hotels/detail/888/"}]
+                    elif mode == "llm":
+                        pages = [{"title": hotel_name,
+                                  "snippet": f"{hotel_name} 北山街10号 湖景大床房 每晚¥428 不含早",
+                                  "url": "https://example.invalid/h"}]
+                out.append((tool, args, {"ok": True, "data": {"webpages": pages}}))
+            return out
+
+        orch.llm = fake_llm
+        orch.run_calls = fake_run
+        orch.collect_wiki_sources = lambda *a, **k: {}
+        ext = {"pois": ledger, "adcode": "330100", "results": [], "legs": [], "external_count": 0}
+        plan = run_curated_plan(needs={"destination_city": "杭州", "days": 2, "party_size": 2,
+                                      "budget_yuan": 2000, "themes": []},
+                                question="杭州两日游", ext=ext, pages=[],
+                                start_date="2026-12-26", thinking="off", quiet=True,
+                                max_external=32, mark=lambda _: None)
+        return plan, llm_seen, ext
+
+    try:
+        plan, llm_seen, ext = run("klook")
+        h = next(i for d in plan["days"] for i in d["timeline"] if i["type"] == "hotel")
+        assert h["cost"] == 320 and h["price_source"] == "klook_ref", h
+        assert not h["requires_budget_check"] and h["price_evidence"]["snippet"].startswith("参考价：")
+        assert plan["sources"]["hotel_price_llm"]["llm_calls"] == 0 and not llm_seen
+        assert plan["sources"]["llm_calls"] == 1
+        queries = [row["args"] for row in plan["sources"]["gap_asks"] if "site:klook.com" in row["args"]]
+        assert len(queries) == 1 and hotel_name.split("(")[0][:2] in queries[0]
+
+        plan, llm_seen, _ = run("llm")
+        h = next(i for d in plan["days"] for i in d["timeline"] if i["type"] == "hotel")
+        assert h["cost"] == 428 and h["price_source"] == "qianfan_llm", h
+        assert plan["sources"]["hotel_price_llm"]["matched"] == [hotel_name]
+        assert plan["sources"]["llm_calls"] == 2 and len(llm_seen) == 1
+        # 住宿按间不乘人数：party_size=2 时 lodging 小计仍是 428。
+        assert plan["budget_summary"]["categories"]["lodging"]["known_subtotal"] == 428
+    finally:
+        orch.llm, orch.run_calls, orch.collect_wiki_sources = saved
+
+
 if __name__ == "__main__":
     test_selection()
     test_orchestrator()
@@ -1053,4 +1129,5 @@ if __name__ == "__main__":
     test_batch2_thin_day_backfill()
     test_batch2_must_visit_food_and_empty_groups()
     test_batch2_truncated_curation_json()
-    print("21 组策展、城际排程与景点介绍测试通过")
+    test_orchestrator_hotel_klook_and_llm_fallback()
+    print("22 组策展、城际排程与景点介绍测试通过")

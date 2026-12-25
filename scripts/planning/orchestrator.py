@@ -15,7 +15,8 @@ from typing import Any
 
 from .assemble import build_plan_json, extract_curation, extract_json, planning_budget_limits
 from .audit import minutes
-from .evidence import extract_intercity_evidence, extract_price_evidence
+from .evidence import (extract_hotel_prices_llm, extract_intercity_evidence,
+                       extract_price_evidence, hotel_klook_query, price_evidence)
 from .experts import (CURATOR_PROMPT, NEARBY_HOTEL_KM, NEARBY_MEAL_KM, curator_view,
                       deterministic_day_items, hospitality_for_day, parse_curation,
                       preference_coverage, repair_day_hospitality)
@@ -141,7 +142,8 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
     # 酒店核价位置不变（每晚一家，要等选完才知道是哪家）；就近补查排在核价之后，
     # 跟它共用 max_external，先给核价留够额度，剩下的才能用于周边搜。
     sights = list(dict.fromkeys(n for d in suggestion["days"] for n in d["names"] if n in ext["pois"]))
-    pricing_reserve = len(sights) + max(0, total_days - 1)
+    # 每家酒店至多两路检索（Klook 定向 + 全名通用兜底），给就近补查留出核价额度。
+    pricing_reserve = len(sights) + 2 * max(0, total_days - 1)
     # 已选点才有核价必要：景点票价不能用 POI 人均消费推断。
     # size=8：千帆前 3 条常被旅行社软文占满，百科/官网的"门票 免费"页排在第 4 位开外
     # （七里山塘实测 size=3 全软文、size=8 第 4 条就是免费词条）；top_k 只改返回条数，不多花调用。
@@ -272,31 +274,62 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
         late = "首日到达较晚，" if x.get("reason") == "late_arrival" else ""
         warnings.append(f"{late}day{x['day']} 仅 {x['available']} 个真实景点，未达到每日 {x['minimum']} 个的目标")
     # 酒店核价位置不变：每晚一家，选完才知道是哪家。景点核价已在选餐宿之前发完（见上）。
-    pricing = list(pricing_calls)
-    for day in groups:
-        for item in day["items"]:
-            if item["type"] == "hotel":
-                pricing.append(("qianfan_web_search", {"q": f"{item['name']} {city} 每晚 房价", "size": 8}))
-    hotel_pricing = pricing[len(pricing_calls):]
+    # 同一酒店多晚沿用只查一次；每家发 Klook 定向（索引摘要直接带"¥ xxx 每晚"）与全名通用两路。
+    hotel_names = list(dict.fromkeys(item["name"] for day in groups for item in day["items"]
+                                     if item["type"] == "hotel"))
+    hotel_pricing: list[tuple[str, dict]] = []
+    klook_queries = [("qianfan_web_search", {"q": hotel_klook_query(n, city), "size": 8})
+                     for n in hotel_names]
+    general_queries = [("qianfan_web_search", {"q": f"{n} {city} 每晚 房价", "size": 8})
+                       for n in hotel_names]
+    # Klook 定向排在前面：max_external 吃紧时优先保证每家酒店都至少查到 Klook 这一路。
+    hotel_pricing = klook_queries + general_queries
     remaining = max(0, max_external - ext["external_count"]) if max_external else len(hotel_pricing)
-    if hotel_pricing and remaining:
-        results = run_calls(hotel_pricing[:remaining], quiet)
+    sent_hotel_pricing = hotel_pricing[:remaining] if remaining else []
+    if sent_hotel_pricing:
+        results = run_calls(sent_hotel_pricing, quiet)
         ext["results"] += results
         ext["external_count"] += len(results)
+    pricing = list(pricing_calls) + sent_hotel_pricing
     if pricing:
         ext["gap_asks"] = [{"tool": t, "args": a} for t, a in pricing]
     ext["external_count"] += len(rail_log)
     for day in groups:
         for item in day["items"]:
             if item["type"] in ("attraction", "hotel") and item.get("cost") is None:
-                fact = extract_price_evidence(item["name"], item["type"], ext["results"])
+                fact = extract_price_evidence(item["name"], item["type"], ext["results"], city)
                 item["price_evidence"] = fact
                 item["requires_budget_check"] = True
                 if fact.get("value") is not None and fact.get("match_status") == "matched":
                     item["cost"] = fact["value"]
                     item["source"] = "web_search"
-                    item["price_source"] = "qianfan"
+                    item["price_source"] = fact.get("price_source") or "qianfan"
                     item["requires_budget_check"] = False
+    # 规则与 Klook 都没拿到房价的，批量交给 LLM 从候选页摘要里提取，再由代码逐条复核同店与口径。
+    unresolved_hotels = list(dict.fromkeys(
+        item["name"] for day in groups for item in day["items"]
+        if item["type"] == "hotel" and item.get("cost") is None))
+    hotel_llm_report: dict[str, Any] = {"requested": len(unresolved_hotels), "llm_calls": 0,
+                                       "matched": [], "unresolved": unresolved_hotels}
+    if unresolved_hotels:
+        facts, hotel_llm_report = extract_hotel_prices_llm(
+            unresolved_hotels, ext["results"], city, thinking=thinking, llm_call=llm)
+        for day in groups:
+            for item in day["items"]:
+                if item["type"] == "hotel" and item.get("cost") is None:
+                    fact = facts.get(item["name"])
+                    if fact:
+                        item["cost"] = fact["value"]
+                        item["source"] = "web_search"
+                        item["price_source"] = "qianfan_llm"
+                        item["requires_budget_check"] = False
+                        item["price_evidence"] = price_evidence(fact, query=fact.get("query") or "")
+        if hotel_llm_report.get("warning"):
+            warnings.append(hotel_llm_report["warning"])
+        mark(f"D 住宿核价    LLM 兜底 {hotel_llm_report['llm_calls']} 次，"
+             f"命中 {len(hotel_llm_report['matched'])}/{len(unresolved_hotels)} 家")
+    for day in groups:
+        for item in day["items"]:
             if is_rail(item) and "→" in item["name"]:
                 left, right = item["name"].split("→", 1)
                 fact = extract_intercity_evidence(left, right, ext["results"])
@@ -377,8 +410,9 @@ def run_curated_plan(*, needs: dict[str, Any], question: str, ext: dict[str, Any
     # （legacy 的城际段只是信息条，不传也就不要求）。
     rail_info = {"outbound": outbound, "return": back} if intercity else None
     plan = build_plan_json(needs, question, final, ext, pages, start_date,
-                           1, time.perf_counter() - started,
+                           1 + hotel_llm_report.get("llm_calls", 0), time.perf_counter() - started,
                            thinking, quiet, rail=rail_info)
+    plan["sources"]["hotel_price_llm"] = hotel_llm_report
     plan["sources"]["agent_runs"] = [{"agent": "AttractionCurator", "selected": len(selected),
                                       "seconds": llm_result["seconds"]}]
     plan["requirement_coverage"] = coverage

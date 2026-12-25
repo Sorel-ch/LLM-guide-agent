@@ -122,8 +122,10 @@ def run_plan(question: str, *, date: str | None = None, needs: dict | None = Non
         plan = run_curated_plan(needs=needs, question=question, ext=ext, pages=pages,
                                 start_date=start_date, thinking=thinking, quiet=quiet,
                                 max_external=max_external, mark=mark)
-        # A（澄清/抽取）+ C（策展）+ 景点介绍的真实合计；介绍没有原文时不调用。
-        total_llm = llm_calls + 1 + plan["sources"].get("introductions", {}).get("llm_calls", 0)
+        # A（澄清/抽取）+ C（策展）+ 景点介绍 + 酒店 LLM 兜底的真实合计；后两者无原文/无候选时不调用。
+        total_llm = (llm_calls + 1
+                     + plan["sources"].get("introductions", {}).get("llm_calls", 0)
+                     + plan["sources"].get("hotel_price_llm", {}).get("llm_calls", 0))
         plan["sources"]["llm_calls"] = total_llm
         plan["sources"]["seconds"] = round(time.perf_counter() - t_start, 1)
         return {"needs": needs, "start_date": start_date, "wiki_pages": pages,

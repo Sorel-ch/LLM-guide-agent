@@ -16,7 +16,9 @@ JSON 字符串里）仍兼容，读历史产物时不必改解析。
 
 from __future__ import annotations
 
+import json
 import re
+from datetime import datetime, timedelta
 from typing import Any
 
 from .external import SEARCH_TOOLS, clean_snippet, page_text, web_search_pages
@@ -69,10 +71,146 @@ PRICE_RANGE_RE = re.compile(r"\d+(?:\.\d+)?\s*[-~—至到]\s*\d+(?:\.\d+)?\s*�
 FACILITY_RE = re.compile(r"游泳池|健身房|停车|寄存|租赁|押金|观光车|索道|缆车|电梯|摆渡")
 # 房产挂牌页不是酒店：数字是每平米单价或总价（2026-12-19 武汉实测："滨湖大厦|…133.91平方米
 # 房源信息 产权性质 商住两用"的挂牌页被当成房价，一间房 17183 元，两人全程 19811 元）。
-PROPERTY_RE = re.compile(r"平方米|平米|产权|房源|楼盘|首付|二手房")
+# 只拦产权/挂牌/每平米单价，不能只因"平方米/平米"整页丢弃——酒店页常写"大床 28平方米"房型面积。
+PROPERTY_RE = re.compile(r"产权|房源信息|楼盘|首付|二手房|元\s*/\s*(?:平方米|平米|㎡)|每平米|每平方米")
+
+# Klook 摘要里直接带 "¥ 261.2 每晚"（货币符号在前），通用 PRICE_RE 认不到。
+# 只认人民币 ¥/￥/CNY：Klook 香港站是 HK$、台湾站是 NT$、国际站是 US$/€/£，绝不能当人民币入账。
+NIGHTLY_PRICE_RE = re.compile(
+    r"(?:[¥￥]|CNY)\s*(?P<symbol_value>\d{1,3}(?:,\d{3})+|\d{2,5}(?:\.\d+)?)(?!\d)\s*(?:每晚|/晚|元/晚|每间每晚)|"
+    r"(?P<text_value>\d{2,5}(?:\.\d+)?)\s*元\s*(?:每晚|/晚|/间夜)")
+HOTEL_GENERIC_BRANCH_RE = re.compile(
+    r"(?:酒店|宾馆|旅馆|旅舍|民宿|公寓|客栈|招待所|饭店|地铁站|地铁|号线|附近|商圈|内宾|店|\s|[()（）])")
 # 单价的可信上限：门票、每晚房价高过它就不是这个口径的价（挂牌单价、团费、年卡……）。
 # 证据照留，match_status 记 ambiguous，不进 known_total。
 PLAUSIBLE_MAX = {"attraction": 1000, "hotel": 5000}
+
+# 常见繁简差异（Klook 港/台站摘要是繁体）：比对同分店前做轻量归一。
+_TRAD_PAIRS = (
+    "漢汉 蘇苏 鐵铁 場场 車车 館馆 飯饭 區区 東东 門门 廣广 龍龙 華华 國国 際际 灣湾 島岛 橋桥 頭头 "
+    "號号 線线 長长 樂乐 園园 風风 溫温 灘滩 賓宾 濱滨 藝艺 術术 廈厦 銀银 軒轩 雲云 騰腾 達达 匯汇 "
+    "財财 經经 貿贸 鳳凤 寶宝 麗丽 詩诗 韻韵 閣阁 樓楼 臺台 灣湾 書书 館馆 廟庙 宮宫 觀观 興兴 寧宁 "
+    "陽阳 陰阴 鎮镇 縣县 鄉乡 關关 廳厅 傑杰 倫伦 優优 悅悦 萊莱 維维 納纳 亞亚 凱凯 悅悦 時时 尙尚"
+)
+_TRAD_TO_SIMP = str.maketrans({p[0]: p[1] for p in _TRAD_PAIRS.split() if len(p) == 2})
+
+
+def _simp(text: str) -> str:
+    return str(text or "").translate(_TRAD_TO_SIMP)
+
+
+def _hotel_brand(name: str, city: str = "") -> str:
+    """酒店品牌/主体核心词：去括号、去城市前缀、去尾部通用住宿词。"""
+    stem = _simp(re.split(r"[(（]", str(name or ""), maxsplit=1)[0].strip())
+    if city and stem.startswith(city) and len(stem) > len(city) + 1:
+        stem = stem[len(city):]
+    brand = re.sub(r"(?:酒店|宾馆|旅馆|民宿|公寓|客栈|旅舍|饭店)+$", "", stem).strip()
+    return brand if len(brand) >= 2 else stem
+
+
+def _branch_chunks(cleaned: str) -> list[str]:
+    """把剥完通用词的分店串切成地标词块：文二西路西溪湿地 → 文二西路 / 西溪湿地。
+    只按"路/街/道"收尾切（不按单字"山/桥"切，避免"中山北路"被切碎）。"""
+    chunks, buf = [], ""
+    for ch in cleaned:
+        buf += ch
+        if ch in "路街道" and len(buf) >= 2:
+            chunks.append(buf)
+            buf = ""
+    if len(buf) >= 2:
+        chunks.append(buf)
+    return chunks
+
+
+def _hotel_target_chunks(name: str, city: str = "") -> list[str]:
+    brand = _hotel_brand(name, city)
+    target = ""
+    for p in re.findall(r"[(（]([^)）]+)[)）]", _simp(name)):
+        cleaned = p.replace(city, "") if city else p
+        cleaned = HOTEL_GENERIC_BRANCH_RE.sub("", cleaned).replace(brand, "")
+        target += cleaned
+    return _branch_chunks(target)
+
+
+def _norm_branch_text(text: str, city: str, brand: str) -> str:
+    s = _simp(text)
+    if city:
+        s = s.replace(_simp(city), "")
+    if brand:
+        s = s.replace(_simp(brand), "")
+    return HOTEL_GENERIC_BRANCH_RE.sub("", s)
+
+
+def _paren_branches(text: str, city: str, brand: str) -> list[str]:
+    out = []
+    for p in re.findall(r"[(（]([^)）]+)[)）]", _simp(text)):
+        nb = _norm_branch_text(p, city, brand)
+        if nb:
+            out.append(nb)
+    return out
+
+
+def hotel_same_branch(name: str, text: str, city: str = "", title: str | None = None) -> bool:
+    """酒店同店校验：品牌核心词必须命中，且分店归属与目标一致。
+
+    - 标题带括号分店名时，比较去城市/品牌/通用词后的分店地标词块集合（允许"地铁站"后缀差异），
+      防止"如家(杭州西湖店)"误中"如家(杭州西湖解放路佑圣观路店)"。
+    - 标题无括号分店名时，要求目标分店串去通用词后连续出现在正文中（防"石路店"冒充"石路步行街店"）。
+    - 目标本身无括号分店名时只要求品牌词命中。
+    """
+    raw = clean_snippet(text)
+    t = _simp(raw)
+    brand = _hotel_brand(name, city)
+    if not brand or brand not in t:
+        return False
+    target_parens = _paren_branches(name, city, brand)
+    if not target_parens:
+        return True
+    head = _simp(title) if title else _simp(raw[:60].split("。")[0])
+    cand_list = _paren_branches(head, city, brand)
+    t_chunks = sorted(_branch_chunks("".join(target_parens)))
+    if cand_list:
+        return any(sorted(_branch_chunks(cb)) == t_chunks for cb in cand_list)
+    joined = _norm_branch_text(raw, city, brand)
+    target_joined = "".join(target_parens)
+    return bool(target_joined) and target_joined in joined
+
+
+def hotel_klook_query(name: str, city: str) -> str:
+    """Klook 定向查询：城市 + 品牌 + 最多两个分店地标块 + site:klook.com 每晚，控制在 72 单位内。"""
+    brand = _hotel_brand(name, city)
+    chunks = _hotel_target_chunks(name, city)[:2]
+
+    def build(kw: list[str]) -> str:
+        return " ".join(p for p in (city, brand, *kw, "site:klook.com", "每晚") if p)
+
+    q = build(chunks)
+    while query_units(q) > 70 and chunks:
+        chunks = chunks[:-1]
+        q = build(chunks)
+    return q
+
+
+def query_units(text: str) -> int:
+    return sum(1 if ord(ch) <= 0x7F else 2 for ch in text)
+
+
+def _klook_hotel_fact(name: str, page: dict, city: str = "") -> dict[str, Any] | None:
+    """Klook 单页每晚参考价：只认同分店、人民币报价，且价格在摘要头部（店名与地址附近）。"""
+    if "klook" not in str(page.get("url") or "").lower():
+        return None
+    text = clean_snippet(page_text(page))
+    if not hotel_same_branch(name, text, city, title=str(page.get("title") or "")):
+        return None
+    head = _simp(clean_snippet(f"{page.get('title') or ''} {page.get('snippet') or ''}"))
+    for m in NIGHTLY_PRICE_RE.finditer(head):
+        raw = (m.group("symbol_value") or m.group("text_value") or "").replace(",", "")
+        value = int(round(float(raw)))
+        if m.start() > 240 or not (30 <= value <= PLAUSIBLE_MAX["hotel"]):
+            continue
+        return {"value": value, "scope": "night", "text": "参考价：" + text[:200],
+                "match_status": "matched", "source_tag": "klook_ref"}
+    return None
 
 
 def _fact_ambiguous(kind: str, text: str, alias: str, value: int) -> bool:
@@ -132,7 +270,20 @@ def _status(kind: str, text: str, alias: str, fact: dict[str, Any]) -> str:
     return "ambiguous" if _fact_ambiguous(kind, text, alias, fact["value"]) else "matched"
 
 
-def _page_fact(name: str, kind: str, page: dict) -> dict[str, Any] | None:
+def _hotel_query_relevant(name: str, query: str, city: str = "") -> bool:
+    q = str(query or "")
+    if not q:
+        return False
+    if name in q or q == hotel_klook_query(name, city):
+        return True
+    brand = _hotel_brand(name, city)
+    if not (brand and brand in q):
+        return False
+    return ("klook" in q or "房价" in q or "每晚" in q
+            or any(c in q for c in _hotel_target_chunks(name, city)))
+
+
+def _page_fact(name: str, kind: str, page: dict, city: str = "") -> dict[str, Any] | None:
     """单页取价：返回 fact（含 match_status），没有可归属价格返回 None。
 
     优先级：① 实体紧邻价格（含"降为/下调至"现价）；② 实体绑定免费；
@@ -142,7 +293,10 @@ def _page_fact(name: str, kind: str, page: dict) -> dict[str, Any] | None:
     房产挂牌页同理，不是酒店房价。
     """
     text = clean_snippet(page_text(page))
-    if not entity_matches(name, text):
+    if kind == "hotel":
+        if not hotel_same_branch(name, text, city, title=str(page.get("title") or "")):
+            return None
+    elif not entity_matches(name, text):
         return None
     title = str(page.get("title") or "")
     if kind == "attraction" and FACILITY_RE.search(title):
@@ -195,10 +349,14 @@ def price_evidence(fact: dict[str, Any] | None, query: str = "",
                    status: str = "no_price") -> dict[str, Any]:
     if not fact:
         return {"query": query, "match_status": status, "value": None}
-    return {"query": query, "title": fact.get("title"), "url": fact.get("url"),
-            "date": fact.get("date"), "snippet": str(fact.get("text") or "")[:240],
-            "scope": fact.get("scope"), "value": fact.get("value"),
-            "match_status": fact.get("match_status", "matched")}
+    out = {"query": query or fact.get("query") or "", "title": fact.get("title"),
+           "url": fact.get("url"), "date": fact.get("date"),
+           "snippet": str(fact.get("text") or fact.get("snippet") or "")[:240],
+           "scope": fact.get("scope"), "value": fact.get("value"),
+           "match_status": fact.get("match_status", "matched")}
+    if fact.get("price_source"):
+        out["price_source"] = fact["price_source"]
+    return out
 
 
 def extract_intercity_fact(origin: str, destination: str,
@@ -267,16 +425,32 @@ def extract_price(name: str, kind: str, results: list[tuple[str, dict, dict]]) -
 
 
 def extract_price_evidence(name: str, kind: str,
-                           results: list[tuple[str, dict, dict]]) -> dict[str, Any]:
-    queries = [str(args.get("q") or "") for tool, args, payload in results
-               if tool in SEARCH_TOOLS and (name in str(args.get("q") or "")
-                                                  or entity_matches(name, str(args.get("q") or "")))]
-    relevant = [(tool, args, payload) for tool, args, payload in results
-                if str(args.get("q") or "") in queries]
+                           results: list[tuple[str, dict, dict]],
+                           city: str = "") -> dict[str, Any]:
+    if kind == "hotel":
+        relevant = [(tool, args, payload) for tool, args, payload in results
+                    if tool in SEARCH_TOOLS and _hotel_query_relevant(name, str(args.get("q") or ""), city)]
+    else:
+        relevant = [(tool, args, payload) for tool, args, payload in results
+                    if tool in SEARCH_TOOLS and (name in str(args.get("q") or "")
+                                                       or entity_matches(name, str(args.get("q") or "")))]
+    queries = [str(args.get("q") or "") for _t, args, _p in relevant]
     if not queries:
         return price_evidence(None, status="no_successful_response")
     if not any(payload.get("ok") and web_search_pages(payload) for _t, _a, payload in relevant):
         return price_evidence(None, query=queries[0], status="no_successful_response")
+    if kind == "hotel":
+        # Klook 摘要直接给"¥ xxx 每晚"：优先于 OTA 红包/早餐等规则结果。
+        for _t, args, payload in relevant:
+            if not payload.get("ok"):
+                continue
+            for page in web_search_pages(payload):
+                fact = _klook_hotel_fact(name, page, city)
+                if fact:
+                    fact.update(query=args.get("q"), title=page.get("title"),
+                                url=page.get("url"), date=page.get("date"),
+                                price_source=fact.pop("source_tag", "klook_ref"))
+                    return price_evidence(fact)
     # 扫完所有相关页再定：首个命中若是歧义价（旅行社软文/服务价），后面的干净页
     # 仍可能给出可归属价。四城实测：七里山塘第 3 页就是"门票 免费"的百科页，
     # 旧逻辑在第 1 页的 99 元联票处提前返回，把它判成 ambiguous 挡在预算外。
@@ -285,18 +459,160 @@ def extract_price_evidence(name: str, kind: str,
         if not payload.get("ok"):
             continue
         for page in web_search_pages(payload):
-            fact = _page_fact(name, kind, page)
+            fact = _page_fact(name, kind, page, city)
             if not fact:
                 continue
             fact.update(query=args.get("q"), title=page.get("title"), url=page.get("url"),
                         date=page.get("date"))
             if fact.get("match_status") == "matched":
-                return fact
+                return price_evidence(fact, query=str(args.get("q") or ""))
             if fallback is None:
                 fallback = fact
     if fallback is not None:
-        return fallback
+        return price_evidence(fallback, query=str(fallback.get("query") or ""))
     return price_evidence(None, query=queries[0], status="no_price")
+
+
+HOTEL_LLM_PROMPT = (
+    "你是酒店房价证据提取员。只从给定网页摘要里提取该酒店【同一分店】的每晚人民币房价。\n"
+    "硬规则：\n"
+    "1. 必须核对品牌与括号内分店地标/地址，品牌相同但分店不同一律 value=null。\n"
+    "2. 只认房费（每晚/间夜）；红包、优惠券、押金、早餐费(/人)、加床、接送机、停车费、钟点房、"
+    "月租、房产每平米单价都不是房费。\n"
+    "3. 只认人民币（¥/￥/元/CNY）；HK$、NT$、US$、€、£ 等非人民币报价一律 value=null。\n"
+    "4. Klook 的‘近30天最低/参考某日价格’可以提取，reference 标 true；‘¥ --’占位或‘登录看低价’返回 null。\n"
+    "5. 只输出 JSON：{\"prices\":[{\"name\":\"输入的酒店原名\",\"value\":数字或null,\"page_index\":序号或null,"
+    "\"quote\":\"支撑价格的原文片段(须含该数字)\",\"reference\":true或false}]}"
+)
+
+# LLM 兜底复核：这些词出现在价格紧邻窗口时，说明数字是附加费/优惠/外币/其他口径。
+_LLM_BAD_WINDOW_RE = re.compile(
+    r"HK\$|NT\$|US\$|S\$|A\$|AUD|USD|CNH|€|£|港币|港元|台币|美元|新币|澳元|欧元|"
+    r"早餐|红包|优惠券|代金券|押金|接送|接机|送机|停车|加床|钟点|小时房|月租|长租|"
+    r"物业费|水费|电费|元/平|元\s*/\s*㎡|每平米|每平方米|产权|房源")
+
+
+def _validated_llm_hotel_fact(name: str, row: dict, info: dict, city: str) -> dict[str, Any] | None:
+    raw_val = row.get("value")
+    if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+        return None
+    value = int(round(float(raw_val)))
+    if not (30 <= value <= PLAUSIBLE_MAX["hotel"]):
+        return None
+    page_index = row.get("page_index")
+    if isinstance(page_index, bool) or not isinstance(page_index, int) or page_index < 0:
+        return None
+    quote = clean_snippet(str(row.get("quote") or ""))
+    page_text_clean = clean_snippet(info["text"])
+    if len(quote) < 4 or quote not in page_text_clean:
+        return None
+    if not hotel_same_branch(name, page_text_clean, city, title=str(info.get("title") or "")):
+        return None
+    num_matches = list(re.finditer(r"(?<![\d.])\d+(?:\.\d+)?(?![\d])", quote))
+    m = next((x for x in num_matches if abs(float(x.group(0)) - float(raw_val)) < 0.01
+              or int(round(float(x.group(0)))) == value), None)
+    if not m:
+        return None
+    abs_start = page_text_clean.find(quote) + m.start()
+    abs_end = abs_start + (m.end() - m.start())
+    window = page_text_clean[max(0, abs_start - 24):abs_end + 16]
+    if _LLM_BAD_WINDOW_RE.search(window):
+        return None
+    if re.search(r"^\s*(?:元|¥|￥)?\s*(?:/人|每人|人均)", page_text_clean[abs_end:abs_end + 10]):
+        return None
+    vague = bool(row.get("reference") or re.search(r"参考|近30天|最低|起", quote))
+    return {"value": value, "scope": "night",
+            "text": ("参考价：" if vague else "") + quote,
+            "match_status": "matched", "price_source": "qianfan_llm",
+            "title": info.get("title"), "url": info.get("url"),
+            "date": info.get("date"), "query": info.get("query")}
+
+
+def extract_hotel_prices_llm(names: list[str], results: list[tuple[str, dict, dict]],
+                             city: str = "", *, thinking: str = "off",
+                             llm_call=None) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """规则/Klook 都没拿到房价时，把候选页打包给 LLM 做一次批量提取，再由代码逐条复核。
+
+    没有候选页时不调 LLM；模型输出必须绑定输入里真实存在、同分店的页面与原文 quote，
+    且价格窗口不含红包/早餐/外币/押金等干扰词，否则一律不入账。
+    """
+    unique = list(dict.fromkeys(n for n in names if n))
+    report: dict[str, Any] = {"requested": len(unique), "candidate_pages": 0, "llm_calls": 0,
+                              "matched": [], "unresolved": list(unique)}
+    cand_map: dict[str, list[dict]] = {}
+    info_map: dict[tuple[str, int], dict] = {}
+    # 页面发布日期超过 180 天的不当房价候选（实测会小二 2016 年的 143 元会议参考价）。
+    # 日期缺失或解析不了时不拦（OTA 动态页常无发布日期）。
+    min_date = (datetime.now() - timedelta(days=180)).strftime("%Y-%m-%d")
+    for name in unique:
+        rows: list[dict] = []
+        seen: set = set()
+        for tool, args, payload in results:
+            if tool not in SEARCH_TOOLS or not payload.get("ok"):
+                continue
+            q = str(args.get("q") or "")
+            if not _hotel_query_relevant(name, q, city):
+                continue
+            for page in web_search_pages(payload):
+                page_date = str(page.get("date") or "")[:10]
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", page_date) and page_date < min_date:
+                    continue
+                txt = clean_snippet(page_text(page))
+                if (not hotel_same_branch(name, txt, city, title=str(page.get("title") or ""))
+                        or not re.search(r"\d", txt)):
+                    continue
+                key = page.get("url") or (page.get("title"), txt[:80])
+                if key in seen:
+                    continue
+                seen.add(key)
+                idx = len(rows)
+                rows.append({"page_index": idx, "title": str(page.get("title") or "")[:120],
+                             "snippet": txt[:400]})
+                info_map[(name, idx)] = {"text": f"{page.get('title') or ''} {txt}",
+                                         "title": page.get("title"), "url": page.get("url"),
+                                         "date": page.get("date"), "query": q}
+                if len(rows) >= 4:
+                    break
+            if len(rows) >= 4:
+                break
+        if rows:
+            cand_map[name] = rows
+    report["candidate_pages"] = sum(len(v) for v in cand_map.values())
+    if not cand_map:
+        return {}, report
+    payload = [{"name": n, "branch_keywords": _hotel_target_chunks(n, city), "pages": rows}
+               for n, rows in cand_map.items()]
+    if llm_call is None:
+        from .llm import llm as llm_call
+    report["llm_calls"] = 1
+    try:
+        res = llm_call([{"role": "system", "content": HOTEL_LLM_PROMPT},
+                        {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+                       max_tokens=900, thinking=thinking)
+        from .assemble import extract_json
+        parsed = extract_json(res.get("text") or "") or {}
+        items = parsed.get("prices") if isinstance(parsed, dict) else None
+        if not isinstance(items, list):
+            raise ValueError("LLM 房价兜底未返回 prices 数组")
+    except Exception as exc:
+        report["warning"] = f"酒店 LLM 房价提取失败：{type(exc).__name__}"
+        return {}, report
+    facts: dict[str, dict[str, Any]] = {}
+    for row in items:
+        if not isinstance(row, dict):
+            continue
+        name = row.get("name")
+        if name not in cand_map or name in facts:
+            continue
+        idx = row.get("page_index")
+        if isinstance(idx, bool) or not isinstance(idx, int) or (name, idx) not in info_map:
+            continue
+        fact = _validated_llm_hotel_fact(name, row, info_map[(name, idx)], city)
+        if fact:
+            facts[name] = fact
+    report["matched"] = list(facts)
+    report["unresolved"] = [n for n in unique if n not in facts]
+    return facts, report
 
 
 def extract_intercity_evidence(origin: str, destination: str,

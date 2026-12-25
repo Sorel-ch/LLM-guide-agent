@@ -11,7 +11,7 @@
 
 用法:
     .venv/Scripts/python.exe scripts/plan_agent.py "题目原文" [--date 2026-10-08]
-        # 默认 curated：2~3 次 LLM（澄清+策展+wiki 景点介绍），直接出 final_plan 并落盘
+        # 默认 curated：2~4 次 LLM（澄清+策展+可选的酒店房价兜底+wiki 景点介绍），直接出 final_plan 并落盘
     .venv/Scripts/python.exe scripts/plan_agent.py "题目" --pipeline legacy --json
         # 旧全文管线对照：4~5 次 LLM，--json 时才出 final_plan
     .venv/Scripts/python.exe scripts/plan_agent.py "题目" --offline
@@ -97,7 +97,8 @@ def main() -> int:
                + ("，JSON 模式再加 0~1 次分块补轮" if args.json else "")
                if args.pipeline == "legacy" else
                "[offline] curated 默认路径：澄清/抽取 1 次 + 景点策展 1 次 + "
-               "wiki 景点介绍 1 次（无原文则跳过），分天/餐宿/排程/核价/补腿全部由代码执行\n") +
+               "酒店房价兜底 0~1 次（规则未命中且有候选页才调）+ wiki 景点介绍 0~1 次（无原文则跳过），"
+               "分天/餐宿/排程/核价规则/补腿由代码执行\n") +
             f"注入上下文字符 {len(wiki_text)}")
         print("[offline] 第一波清单（POI 与网页搜索同波并发；天气与路段要等 POI 坐标回来，不列在这里）：")
         for i, (t_name, t_args) in enumerate(calls, 1):

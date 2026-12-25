@@ -266,6 +266,130 @@ def entity_matches_public(name, text):
     return entity_matches(name, text)
 
 
+def test_hotel_klook_and_llm_fallback():
+    """Klook 同分店参考价提取 + LLM 批量兜底（含代码侧防串店/防附加费复核）。"""
+    import json as _json
+    from planning.evidence import (extract_hotel_prices_llm, extract_price_evidence,
+                                   hotel_klook_query, hotel_same_branch, query_units)
+
+    def pages(q, *rows):
+        return [("qianfan_web_search", {"q": q},
+                 {"ok": True, "data": {"webpages": [dict(r) for r in rows]}})]
+
+    # Klook 摘要格式：店名 地址 ¥ xxx 每晚（货币符号在前，PRICE_RE 原先认不到）。
+    q_kl = hotel_klook_query("全季酒店(杭州文二西路店)", "杭州")
+    assert query_units(q_kl) <= 72 and "site:klook.com" in q_kl
+    kl_hit = {"title": "全季酒店(杭州文二西路店)",
+              "snippet": "全季酒店(杭州文二西路店) (JI Hotel) 文二西路100号 ¥ 268.5 每晚 此为近30天内最便宜的价格",
+              "url": "https://www.klook.cn/zh-CN/hotels/detail/12345/"}
+    r = extract_price_evidence("全季酒店(杭州文二西路店)", "hotel", pages(q_kl, kl_hit), "杭州")
+    assert r["match_status"] == "matched" and r["value"] == 268 and r["scope"] == "night", r
+    assert r["price_source"] == "klook_ref" and r["snippet"].startswith("参考价："), r
+
+    # 异分店、港币/台币、¥ -- 占位一律不认。
+    wrong_branch = {"title": "全季酒店(杭州西溪海港城店)",
+                    "snippet": "全季酒店(杭州西溪海港城店) 荆长大道658号 ¥ 261.2 每晚",
+                    "url": "https://www.klook.cn/hotels/detail/623208/"}
+    hk_price = {"title": "全季酒店(杭州文二西路店)",
+                "snippet": "全季酒店(杭州文二西路店) 文二西路100号 HK$ 339.7 每晚",
+                "url": "https://www.klook.com/zh-HK/hotels/detail/12345/"}
+    dash_price = {**kl_hit, "snippet": "全季酒店(杭州文二西路店) 文二西路100号 ¥ -- 每晚"}
+    for bad in (wrong_branch, hk_price, dash_price):
+        r = extract_price_evidence("全季酒店(杭州文二西路店)", "hotel", pages(q_kl, bad), "杭州")
+        assert r["match_status"] != "matched", (bad, r)
+    # 繁体同店名（Klook 港站）可以归一命中人民币 ¥ 页面。
+    trad = {"title": "蘇州全季酒店(蘇州觀前街店)",
+            "snippet": "蘇州全季酒店(蘇州觀前街店) 觀前街57號 ¥ 259.4 每晚",
+            "url": "https://www.klook.com/zh-CN/hotels/detail/1/"}
+    r = extract_price_evidence("全季酒店(苏州观前街店)", "hotel", pages("苏州 全季 观前街", trad), "苏州")
+    assert r["match_status"] == "matched" and r["value"] == 259, r
+
+    # 房型面积含"平方米"不再整页误杀；房产挂牌（产权/元/平米）仍拒绝。
+    r = extract_price_evidence("望山塘酒店(苏州山塘街店)", "hotel", pages("望山塘 房价",
+        {"title": "望山塘酒店(苏州山塘街店)",
+         "snippet": "望山塘酒店(苏州山塘街店) 大床 28平方米 无餐食 每晚 388元"}), "苏州")
+    assert r["match_status"] == "matched" and r["value"] == 388, r
+    r = extract_price_evidence("滨湖大厦", "hotel", pages("滨湖大厦 武汉 每晚 房价",
+        {"title": "滨湖大厦|133.91平方米", "snippet": "滨湖大厦 房源信息 产权性质 参考均价17183元/平米"}), "武汉")
+    assert r["match_status"] != "matched", r
+
+    # LLM 兜底：合法同店房价可入账；红包、早餐/人、外币、异分店、编造 quote、编造 value 全被代码拦下。
+    good_page = {"title": "泊悦酒店(苏州平江路店) 预订",
+                 "snippet": "泊悦酒店(苏州平江路店) 姑苏区平江路88号 豪华大床房 32平方米 无餐食 每晚¥458 免费取消",
+                 "url": "https://example.invalid/h1"}
+    red_page = {"title": "泊悦酒店(苏州平江路店)",
+                "snippet": "泊悦酒店(苏州平江路店) 恭喜您获得 20 元红包 入住 12月25日 1晚 退房",
+                "url": "https://example.invalid/h2"}
+    bf_page = {"title": "泊悦酒店(苏州平江路店)",
+               "snippet": "泊悦酒店(苏州平江路店) 成人早餐 ¥68/人 儿童早餐 ¥38/人",
+               "url": "https://example.invalid/h3"}
+    hk_llm_page = {"title": "泊悦酒店(苏州平江路店)",
+                   "snippet": "泊悦酒店(苏州平江路店) 大床房 HK$ 450 每晚",
+                   "url": "https://example.invalid/h4"}
+    other_branch_page = {"title": "泊悦酒店(苏州观前街店)",
+                         "snippet": "泊悦酒店(苏州观前街店) 观前街10号 每晚¥399",
+                         "url": "https://example.invalid/h5"}
+    res = pages("泊悦酒店(苏州平江路店) 苏州 每晚 房价",
+                good_page, red_page, bf_page, hk_llm_page, other_branch_page)
+
+    def fake_llm_ok(messages, **kwargs):
+        return {"text": _json.dumps({"prices": [
+            {"name": "泊悦酒店(苏州平江路店)", "value": 458, "page_index": 0, "quote": "每晚¥458", "reference": False},
+            {"name": "泊悦酒店(苏州平江路店)", "value": 20, "page_index": 1, "quote": "20 元红包", "reference": False},
+        ]}, ensure_ascii=False), "seconds": 0.1}
+
+    facts, rep = extract_hotel_prices_llm(["泊悦酒店(苏州平江路店)"], res, "苏州", llm_call=fake_llm_ok)
+    assert rep["llm_calls"] == 1 and facts["泊悦酒店(苏州平江路店)"]["value"] == 458, (facts, rep)
+    f = facts["泊悦酒店(苏州平江路店)"]
+    assert f["price_source"] == "qianfan_llm" and f["scope"] == "night" and f["url"] == good_page["url"]
+
+    bad_rows = [
+        {"name": "泊悦酒店(苏州平江路店)", "value": 20, "page_index": 1, "quote": "20 元红包"},
+        {"name": "泊悦酒店(苏州平江路店)", "value": 68, "page_index": 2, "quote": "¥68/人"},
+        {"name": "泊悦酒店(苏州平江路店)", "value": 450, "page_index": 3, "quote": "HK$ 450 每晚"},
+        {"name": "泊悦酒店(苏州平江路店)", "value": 399, "page_index": 4, "quote": "每晚¥399"},
+        {"name": "泊悦酒店(苏州平江路店)", "value": 458, "page_index": 0, "quote": "每晚¥999  hallucinated"},
+        {"name": "泊悦酒店(苏州平江路店)", "value": 459, "page_index": 0, "quote": "每晚¥458"},
+        {"name": "泊悦酒店(苏州平江路店)", "value": 458, "page_index": 99, "quote": "每晚¥458"},
+    ]
+    for bad_row in bad_rows:
+        facts, _ = extract_hotel_prices_llm(
+            ["泊悦酒店(苏州平江路店)"], res, "苏州",
+            llm_call=lambda *a, _r=bad_row, **k: {"text": _json.dumps({"prices": [_r]})})
+        assert not facts, (bad_row, facts)
+
+    # 没有候选页时不调用 LLM；LLM 抛错时记 warning 不崩。
+    called = []
+    facts, rep = extract_hotel_prices_llm(
+        ["完全不存在的旅舍(火星店)"], res, "苏州",
+        llm_call=lambda *a, **k: called.append(1) or {})
+    assert not facts and rep["llm_calls"] == 0 and not called
+    facts, rep = extract_hotel_prices_llm(
+        ["泊悦酒店(苏州平江路店)"], res, "苏州",
+        llm_call=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert not facts and rep["llm_calls"] == 1 and "warning" in rep
+    assert hotel_same_branch("泊悦酒店(苏州平江路店)", good_page["snippet"], "苏州")
+
+    # 标题显式核对分店：同品牌邻近/泛地名分店不得串价。
+    assert not hotel_same_branch(
+        "如家酒店(杭州西湖店)", "如家酒店(杭州西湖解放路佑圣观路店) 解放路133号 ¥176 起", "杭州",
+        title="如家酒店(杭州西湖解放路佑圣观路店)")
+    assert not hotel_same_branch(
+        "LBED精选酒店(苏州山塘街石路地铁站店)", "布丁精选酒店(苏州山塘街石路地铁站店) 姑苏区石路太平坊22号",
+        "苏州", title="布丁精选酒店(苏州山塘街石路地铁站店)")
+    assert hotel_same_branch(
+        "全季酒店(苏州观前商业街店)", "苏州全季酒店(苏州观前商业街店) 观前街57-69号 ¥ 259.4 每晚", "苏州",
+        title="苏州全季酒店(苏州观前商业街店) | 2026年最新优惠价格 - Klook客路")
+
+    # 陈旧页面（超过 180 天）不进 LLM 候选，也不触发 LLM 调用。
+    old_page = {**good_page, "date": "2016-08-17 03:09:48"}
+    old_called = []
+    facts, rep = extract_hotel_prices_llm(
+        ["泊悦酒店(苏州平江路店)"], pages("泊悦酒店(苏州平江路店) 房价", old_page), "苏州",
+        llm_call=lambda *a, **k: old_called.append(1) or {})
+    assert not facts and rep["llm_calls"] == 0 and not old_called
+
+
 if __name__ == "__main__":
     test_models()
     test_opening()
@@ -275,4 +399,5 @@ if __name__ == "__main__":
     test_price_evidence_and_budget_choice()
     test_qianfan_price_attribution()
     test_evidence_snippet_key()
-    print("7 组契约与审计测试通过")
+    test_hotel_klook_and_llm_fallback()
+    print("8 组契约与审计测试通过")
